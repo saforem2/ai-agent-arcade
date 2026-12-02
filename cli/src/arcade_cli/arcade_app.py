@@ -580,6 +580,29 @@ class ArcadeApp(App):
             f"Reset — abandoned game saved to {saved.name}" if saved else "Reset — no game in progress"
         )
 
+    def _find_abandoned_index(self) -> int | None:
+        """Scan live log then saved abandoned logs for the last ABANDONED N."""
+        pat = re.compile(r"GAME\s+(\d+)/\d+\s+match-\d+.*?ABANDONED")
+        for log_path in [self.live / "series-runner.log"]:
+            text = read_text(log_path, "")
+            for line in reversed(text.splitlines()):
+                m = pat.search(line)
+                if m:
+                    return int(m.group(1))
+        # Live log was truncated by reset — fall back to the newest abandoned
+        # transcript (sorted by timestamp dir name descending).
+        abandoned = self.live / "abandoned"
+        if abandoned.is_dir():
+            for entry in sorted(abandoned.iterdir(), reverse=True):
+                text = read_text(entry / "series-runner.log", "")
+                if not text:
+                    continue
+                for line in reversed(text.splitlines()):
+                    m = pat.search(line)
+                    if m:
+                        return int(m.group(1))
+        return None
+
     def action_retry_abandoned(self) -> None:
         """Retry the last abandoned series game: re-run that index with
         the same seat order, then continue the remaining games.
@@ -589,15 +612,10 @@ class ArcadeApp(App):
         for the same pairing logs ``CONTINUING at K`` then ``GAME 1/M…``; N is
         still the correct ``--start-index`` for that run because the runner
         re-seeds ``completed`` from ``series-summary.json`` at length K.
+        Falls back to the newest ``abandoned/*/series-runner.log`` when the
+        live log was truncated by a reset (the image #1 case).
         """
-        log = self.live / "series-runner.log"
-        text = read_text(log, "")
-        candidate = None
-        for line in reversed(text.splitlines()):
-            m = re.search(r"GAME\s+(\d+)/\d+\s+match-\d+.*?ABANDONED", line)
-            if m:
-                candidate = int(m.group(1))
-                break
+        candidate = self._find_abandoned_index()
         if candidate is None:
             self.notify("No abandoned game to retry in series-runner.log", severity="warning")
             return
@@ -631,6 +649,7 @@ class ArcadeApp(App):
             self.resume_live = False
             self.start_runner()
         self.notify(f"Retry — restarting Game {candidate}/{self.games} from the opening")
+
 
     def start_replay(self) -> None:
         """Rewind the whole view -- board, match panel and decisions -- to ply 0.
