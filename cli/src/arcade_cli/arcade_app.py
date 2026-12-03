@@ -24,6 +24,7 @@ from . import themes
 ROOT = series.resolve_root()
 ENGINE = ROOT / "engine"
 DEFAULT_LIVE = Path(os.environ.get("ARCADE_LIVE", ".ai-agent-arcade/live"))
+_SIDE_MIN, _SIDE_MAX, _SIDE_DEFAULT, _SIDE_STEP = 36, 60, 2, 46
 
 
 def load_dot_renderer():
@@ -56,6 +57,38 @@ class Snapshot:
     rationale: dict | None
     score: str
     status: str
+    phase: str  # running|paused|thinking|replay|complete|abandoned|failed
+
+
+_PHASE_STYLE = {
+    "running": "bold green",
+    "thinking": "bold cyan",
+    "paused": "bold yellow",
+    "replay": "bold magenta",
+    "complete": "bold white",
+    "abandoned": "bold red",
+    "failed": "bold red",
+    "crashed": "bold red",
+}
+_PHASE_DOT = {"running": "●", "thinking": "◐", "paused": "‖", "replay": "▶", "complete": "✓", "abandoned": "✕", "failed": "✕", "crashed": "⚠"}
+
+
+def _derive_phase(*, paused, replaying, board, result_text, runner_rc, thinking, abandoned_count) -> str:
+    if replaying:
+        return "replay"
+    if paused:
+        return "paused"
+    if runner_rc is not None and runner_rc != 0:
+        return "failed" if abandoned_count else "crashed"
+    if result_text:
+        return "complete" if board.is_game_over(claim_draw=True) else "abandoned"
+    if board.is_game_over(claim_draw=True):
+        return "complete"
+    if thinking is not None:
+        return "thinking"
+    if abandoned_count:
+        return "abandoned"
+    return "running"
 
 
 def read_text(path: Path, default: str = "") -> str:
@@ -167,17 +200,28 @@ _ACCENTS = {
 }
 
 
-def match_markup(board, moves, white, black, game, games, score, status,
-                 standings=None, dark=True, thinking=None):
-    """The original MATCH/MATERIAL/MOVES panel, derived from authoritative SAN.
+def _material_text(board, white, black, dark=True):
+    accent = _ACCENTS[dark]
+    material = sum(
+        PIECE_VALUE[piece.piece_type] * (1 if piece.color else -1)
+        for piece in board.piece_map().values()
+    )
+    if not material:
+        return f"[{accent['muted']}]level  ··············[/]"
+    leader = white if material > 0 else black
+    hue = accent["cyan"] if material > 0 else accent["amber"]
+    margin = abs(material)
+    filled = max(1, min(14, round(margin / 15 * 14)))
+    return (
+        f"[{hue}]{leader}[/] [bold]+{margin}[/]\n"
+        f"[{hue}]{'█' * filled}[/][#4d5668]{'·' * (14 - filled)}[/]\n"
+        f"[{accent['muted']}]ahead by {margin} point{'s' if margin != 1 else ''}[/]"
+    )
 
-    ``standings`` is the end-of-series line (``series.standings_line``),
-    shown only when the caller passes it — typically once the series is
-    complete. ``dark`` selects the content accents for the terminal
-    background; the default preserves the historical dark-terminal palette.
-    ``thinking`` is a ``(player, seconds)`` pair for the live turn clock,
-    shown only while a game is in progress.
-    """
+
+def match_markup(board, moves, white, black, game, games, score, status,
+                 standings=None, dark=True, thinking=None, *, phase=None):
+    """MATCH panel: header with phase pill, material bar, and last moves."""
     accent = _ACCENTS[dark]
     replay = chess.Board()
     rows = []
@@ -200,22 +244,7 @@ def match_markup(board, moves, white, black, game, games, score, status,
             f"[{accent['slate']}]{chess.square_name(move.from_square)}→{chess.square_name(move.to_square)}[/] {mark}"
         )
 
-    material = sum(
-        PIECE_VALUE[piece.piece_type] * (1 if piece.color else -1)
-        for piece in board.piece_map().values()
-    )
-    if material:
-        leader = white if material > 0 else black
-        hue = accent["cyan"] if material > 0 else accent["amber"]
-        margin = abs(material)
-        filled = max(1, min(14, round(margin / 15 * 14)))
-        material_text = (
-            f"[{hue}]{leader}[/] [bold]+{margin}[/]\n"
-            f"[{hue}]{'█' * filled}[/][#4d5668]{'·' * (14 - filled)}[/]\n"
-            f"[{accent['muted']}]ahead by {margin} point{'s' if margin != 1 else ''}[/]"
-        )
-    else:
-        material_text = f"[{accent['muted']}]level  ··············[/]"
+    material_text = _material_text(board, white, black, dark)
 
     if board.is_checkmate():
         winner = black if board.turn else white
@@ -228,8 +257,9 @@ def match_markup(board, moves, white, black, game, games, score, status,
 
     moves_text = "\n".join(reversed(rows[-12:])) if rows else f"[{accent['muted']}]no moves yet[/]"
     panel = (
-        f"[bold {accent['cyan']}]MATCH[/]\nGame {game}/{games} · ply {len(rows)} · move {(len(rows) + 1) // 2}\n"
-        f"{white} vs {black}\n{score}\n{state}\nstatus: {status}"
+        f"[bold {accent['cyan']}]MATCH[/]  {pill}\n"
+        f"Game {game}/{games} · ply {len(rows)} · move {(len(rows) + 1) // 2}\n"
+        f"{white} vs {black}\n{score}\n{state}"
     )
     if thinking is not None:
         name, seconds = thinking
@@ -439,6 +469,52 @@ class ArcadeApp(App):
         ("g", "decision_newest", "Latest decision"),
         ("G", "decision_oldest", "Oldest decision"),
     ]
+    def _side_width(self) -> int:
+        try:
+            cur = int(str(self.query_one("#side").styles.width).rstrip(" wch%") or _SIDE_DEFAULT)
+        except Exception:
+            cur = _SIDE_DEFAULT
+        return max(_SIDE_MIN, min(_SIDE_MAX, cur))
+
+    def _set_side_width(self, width: int) -> None:
+        self.query_one("#side").styles.width = f"{max(_SIDE_MIN, min(_SIDE_MAX, width))}"
+
+    def action_resize_side_wider(self) -> None:
+        w = self._side_width()
+        self._set_side_width(w + _SIDE_STEP)
+        self.notify(f"Side panel {self._side_width()}")
+
+    def action_resize_side_narrower(self) -> None:
+        w = self._side_width()
+        self._set_side_width(w - _SIDE_STEP)
+        self.notify(f"Side panel {self._side_width()}")
+
+    def get_system_commands(self, screen):  # type: ignore[override]
+        yield from super().get_system_commands(screen)
+        from textual.app import SystemCommand
+        yield SystemCommand("Pause", "Pause the series runner", self.action_pause)
+        yield SystemCommand("Continue", "Continue the paused runner", self.action_continue_run)
+        yield SystemCommand("Toggle board style", "Switch dot-field / compact board", self.action_toggle_board)
+        yield SystemCommand("Replay", "Rewind board + decisions to ply 0", self.action_replay)
+        yield SystemCommand("Reset game", "Abandon live game and start fresh", self.action_reset)
+        yield SystemCommand("Retry abandoned", "Re-run last ABANDONED game in series", self.action_retry_abandoned)
+        yield SystemCommand("Wider side panel", "Increase MATCH/decisions width ([)", self.action_resize_side_wider)
+        yield SystemCommand("Narrower side panel", "Decrease MATCH/decisions width (])", self.action_resize_side_narrower)
+        yield SystemCommand("Decision newest", "Scroll decisions to newest", self.action_decision_newest)
+        yield SystemCommand("Decision oldest", "Scroll decisions to oldest", self.action_decision_oldest)
+        for name in getattr(themes, "THEME_NAMES", ()):
+            yield SystemCommand(f"Theme: {name}", f"Switch to {name}", lambda n=name: self._apply_theme(n))
+
+    def _apply_theme(self, name: str) -> None:
+        if not getattr(themes, "HAS_THEME_SUPPORT", False):
+            self.notify("Themes unavailable in this Textual build", severity="warning")
+            return
+        try:
+            self.theme = name
+        except Exception as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.notify(f"Theme {name}")
 
     def __init__(
         self,
