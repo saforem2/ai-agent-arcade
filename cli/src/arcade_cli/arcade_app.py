@@ -256,6 +256,10 @@ def match_markup(board, moves, white, black, game, games, score, status,
         state = f"{turn} to move" + (" — CHECK" if board.is_check() else "")
 
     moves_text = "\n".join(reversed(rows[-12:])) if rows else f"[{accent['muted']}]no moves yet[/]"
+    effective = phase if phase is not None else status
+    style = _PHASE_STYLE.get(effective, "bold white")
+    dot = _PHASE_DOT.get(effective, "●")
+    pill = f"[{style}]{dot} {effective.upper()}[/]"
     panel = (
         f"[bold {accent['cyan']}]MATCH[/]  {pill}\n"
         f"Game {game}/{games} · ply {len(rows)} · move {(len(rows) + 1) // 2}\n"
@@ -468,6 +472,8 @@ class ArcadeApp(App):
         ("k", "decision_up", "Decision up"),
         ("g", "decision_newest", "Latest decision"),
         ("G", "decision_oldest", "Oldest decision"),
+        ("right_square_bracket", "resize_side_wider", "Wider side panel"),
+        ("left_square_bracket", "resize_side_narrower", "Narrower side panel"),
     ]
     def _side_width(self) -> int:
         try:
@@ -785,10 +791,20 @@ class ArcadeApp(App):
                 self.runner_error = self.process.stderr.read().strip()
                 if self.runner_error:
                     self.notify(self.runner_error.splitlines()[-1], severity="error", timeout=10)
+        abandoned_count = int(summary.get("abandoned", 0) or summary.get("failures", 0) or 0)
+        thinking_boot = read_thinking(self.live)
+        runner_rc = self.process.returncode if (self.process and self.process.poll() is not None) else None
+        result_text = read_text(self.live / "result.txt").strip()
+        phase = _derive_phase(
+            paused=self.paused, replaying=self.replaying, board=board,
+            result_text=result_text, runner_rc=runner_rc, thinking=thinking_boot,
+            abandoned_count=abandoned_count,
+        )
         snap = Snapshot(
             game=min(complete + 1, self.games), games=self.games,
             white=names[0], black=names[1], ply=len(moves), board=board,
             rationale=rationale, score=score_line(self.live, names[0], names[1], summary), status=status,
+            phase=phase,
         )
         # The active theme can change at runtime via the command palette, so
         # re-derive the background here rather than trusting startup state.
@@ -809,7 +825,7 @@ class ArcadeApp(App):
             thinking = read_thinking(self.live)
         self.query_one("#match", Static).update(match_markup(
             board, moves, snap.white, snap.black, snap.game, snap.games, snap.score, snap.status,
-            standings=standings, dark=dark, thinking=thinking,
+            standings=standings, dark=dark, thinking=thinking, phase=snap.phase,
         ))
         if len(history) != self.last_decision_count or not self.decisions_rendered:
             self.query_one("#decision", Static).update(decision_markup(history, dark=dark))

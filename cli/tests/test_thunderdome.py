@@ -359,7 +359,7 @@ async def test_view_only_archive_reports_complete(tmp_path):
         await pilot.pause()
         app.refresh_state()
 
-        assert "status: complete" in str(app.query_one("#match").content)
+        assert "COMPLETE" in str(app.query_one("#match").content)
 
 
 def test_match_markup_shows_standings_block_when_complete():
