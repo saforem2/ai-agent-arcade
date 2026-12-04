@@ -60,16 +60,6 @@ class Snapshot:
     phase: str  # running|paused|thinking|replay|complete|abandoned|failed
 
 
-_PHASE_STYLE = {
-    "running": "bold green",
-    "thinking": "bold cyan",
-    "paused": "bold yellow",
-    "replay": "bold magenta",
-    "complete": "bold white",
-    "abandoned": "bold red",
-    "failed": "bold red",
-    "crashed": "bold red",
-}
 _PHASE_DOT = {"running": "●", "thinking": "◐", "paused": "‖", "replay": "▶", "complete": "✓", "abandoned": "✕", "failed": "✕", "crashed": "⚠"}
 
 
@@ -178,6 +168,31 @@ PIECE_VALUE = {
     chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0,
 }
 
+# Phase pill colors per background. The pill names a transient state, so it
+# shares the panel's light/dark accent system rather than raw ANSI names
+# ("bold cyan" on a near-white terminal is unreadable).
+_PHASE_STYLE = {
+    True: {
+        "running": "bold #5FAF5F",
+        "thinking": "bold #78d2eb",
+        "paused": "bold #D7AF5F",
+        "replay": "bold #AF87D7",
+        "complete": "bold #E6EEF8",
+        "abandoned": "bold #FF7A7A",
+        "failed": "bold #FF7A7A",
+        "crashed": "bold #FF7A7A",
+    },
+    False: {
+        "running": "bold #16713A",
+        "thinking": "bold #1F5BA5",
+        "paused": "bold #8A5A00",
+        "replay": "bold #5F00AF",
+        "complete": "bold #303030",
+        "abandoned": "bold #B91C1C",
+        "failed": "bold #B91C1C",
+        "crashed": "bold #B91C1C",
+    },
+}
 
 # Content accents per background: the historical cyan/amber palette is kept
 # for dark terminals; light terminals get darker variants so the MATCH and
@@ -257,7 +272,7 @@ def match_markup(board, moves, white, black, game, games, score, status,
 
     moves_text = "\n".join(reversed(rows[-12:])) if rows else f"[{accent['muted']}]no moves yet[/]"
     effective = phase if phase is not None else status
-    style = _PHASE_STYLE.get(effective, "bold white")
+    style = _PHASE_STYLE[dark].get(effective, "bold")
     dot = _PHASE_DOT.get(effective, "●")
     pill = f"[{style}]{dot} {effective.upper()}[/]"
     panel = (
