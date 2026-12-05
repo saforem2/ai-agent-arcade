@@ -449,8 +449,8 @@ def start_match(live, white, black):
             white["name"].lower(),
             "--black",
             black["name"].lower(),
-            "--host",
-            "series-host",
+            # No --host: the series runner applies moves itself, so there is no
+            # one to poke. game.sh stays silent about a missing host seat.
         ],
         env=env,
     )
@@ -600,12 +600,18 @@ def write_summary(path, rows, games_requested, players=None, failures=0):
             wins[second] += 1
         else:
             draws += 1
+    # Manual resets bump the persisted counter from other processes (reset_live),
+    # so never let a rewrite shrink it: keep the larger of the file's value and
+    # this process's failure count. (Lower bound when both happen; the count is
+    # display-only.)
+    persisted = _load_persisted_summary(path, players)
+    prior_abandoned = int((persisted or {}).get("abandoned") or 0) if persisted else 0
     payload = {
         "games_requested": games_requested,
         "games_complete": len(rows),
         "wins": wins,
         "draws": draws,
-        "abandoned": failures,
+        "abandoned": max(prior_abandoned, failures),
         "matches": [{"match": number, "result": result} for number, result in rows],
     }
     payload["standings"] = standings_line(payload, players)
@@ -684,8 +690,8 @@ RESET_TRUNCATE = (
     "moves.txt", "fen.txt", "decision_log.jsonl", "banner.txt", "result.txt",
     "white-model.log", "black-model.log", "series-runner.log", "stage_log.txt",
 )
-# series-summary.json intentionally kept: pairing tally survives reset/retry
-# via _load_persisted_summary in run_series. Do not re-add it here.
+# series-summary.json intentionally kept: pairing tally and abandoned counter
+# survive reset/retry via _load_persisted_summary / bump_abandoned_counter.
 RESET_UNLINK = ("pending.txt", "thinking.txt")
 RESET_PRESERVE = (
     "moves.txt", "decision_log.jsonl", "names.txt", "series-runner.log", "fen.txt",
@@ -724,6 +730,9 @@ def reset_live(live):
     or ``None`` when there was no game in progress to preserve.
 
     Archived matches under ``games/`` are never touched.
+
+    Bumps the ``abandoned`` counter in a persisted ``series-summary.json`` (when one
+    exists) so manual resets are counted alongside in-process runner failures.
     """
     live = Path(live)
     moves = (live / "moves.txt").read_text().split() if (live / "moves.txt").exists() else []
@@ -745,7 +754,21 @@ def reset_live(live):
     for stale in live.glob("pending.stale.*.txt"):
         stale.unlink(missing_ok=True)
     abandon_live_matches()
+    if saved is not None:
+        bump_abandoned_counter(live / "series-summary.json")
     return saved
+
+
+def bump_abandoned_counter(path):
+    """Increment the persisted ``abandoned`` tally by one, if the file parses."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
+        return
+    data["abandoned"] = int(data.get("abandoned") or 0) + 1
+    Path(path).write_text(json.dumps(data, indent=2) + "\n")
 
 
 def apply_effort_override(players, effort):

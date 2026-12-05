@@ -134,12 +134,15 @@ def run_wrapper(live, env, game, *args):
 # gating
 
 @pytest.mark.parametrize("game", ["chess", "xiangqi"])
-def test_no_host_file_yields_not_notified(tmp_path, game):
+def test_no_host_file_is_silent(tmp_path, game):
+    """No seated host -> game.sh says nothing about notification. An unattended
+    series runner drives the room itself; a poke (and its failure noise) is pure
+    noise there."""
     live, env, _ = setup_live(tmp_path, game)
     r = run_wrapper(live, env, game, "submit", GAMES[game]["move"])
     assert r.returncode == 0, r.stderr
     assert "STAGED:" in r.stdout
-    assert "HOST NOT NOTIFIED (no host.txt)" in r.stdout
+    assert "HOST NOT" not in r.stdout
     assert (live / "pending.txt").exists()
 
 

@@ -385,12 +385,12 @@ def run_wrapper(live, env, *args, chess_name="RED"):
     )
 
 
-def test_wrapper_no_host_file_yields_not_notified(wrapped):
+def test_wrapper_no_host_file_is_silent(wrapped):
     live, env, _ = wrapped
     r = run_wrapper(live, env, "stage", "imp.red")
     assert r.returncode == 0, r.stderr
     assert "STAGED:" in r.stdout
-    assert "HOST NOT NOTIFIED (no host.txt)" in r.stdout
+    assert "HOST NOT" not in r.stdout
     assert (live / "pending.txt").exists()
 
 
