@@ -182,7 +182,7 @@ def test_decision_request_uses_low_reasoning_and_room_for_visible_json(monkeypat
     series.request_decision(series.PLAYERS["gpt-oss"], "choose", 180)
 
     assert captured["reasoning_effort"] == "low"
-    assert captured["max_tokens"] == 8192
+    assert captured["max_tokens"] == series.DEFAULT_MAX_TOKENS
     assert captured["url"].endswith("/resource_server/metis/api/v1/chat/completions")
     assert captured["model"] == "gpt-oss-120b"
     assert captured["authorization"] == "Bearer secret-token"
@@ -192,7 +192,7 @@ def test_ask_retries_timeout_and_records_reasoning_usage(tmp_path, monkeypatch):
     board = chess.Board()
     calls = []
 
-    def fake_request(player, prompt, timeout):
+    def fake_request(player, prompt, timeout, **kwargs):
         calls.append(timeout)
         if len(calls) == 1:
             raise subprocess.TimeoutExpired(["gateway"], timeout)
@@ -320,6 +320,9 @@ def test_reset_live_archives_an_interrupted_game_then_clears_it(tmp_path):
     (live / "moves.txt").write_text("e4 e5\n")
     (live / "decision_log.jsonl").write_text('{"ply": 1}\n')
     (live / "series-runner.log").write_text("GAME 1/1\n")
+    (live / "white-model.log").write_text("ply 1 thinking (attempt 1)\n")
+    (live / "black-model.log").write_text("ply 2 thinking (attempt 1)\n")
+    (live / "stage_log.txt").write_text("1796000000\tWHITE\t1\te4\n")
 
     saved = series.reset_live(live)
 
@@ -328,6 +331,11 @@ def test_reset_live_archives_an_interrupted_game_then_clears_it(tmp_path):
     assert (live / "moves.txt").read_text().strip() == ""
     assert not (live / "decision_log.jsonl").read_text().strip()
     assert not (live / "pending.txt").exists()
+    # per-attempt model logs survive so a stall can be diagnosed post-mortem
+    assert (saved / "white-model.log").read_text().startswith("ply 1")
+    assert (saved / "black-model.log").read_text().startswith("ply 2")
+    assert (saved / "stage_log.txt").read_text().strip().endswith("e4")
+    assert (live / "white-model.log").read_text() == ""
 
 
 def test_reset_live_on_an_empty_directory_archives_nothing(tmp_path):
@@ -429,7 +437,7 @@ def test_ask_records_thinking_seconds_and_cleans_up_thinking_file(tmp_path, monk
     the TUI can show elapsed), lands in the decision row, then is removed."""
     import time as time_module
 
-    def fake_request(player, prompt, timeout):
+    def fake_request(player, prompt, timeout, **kwargs):
         assert (tmp_path / "thinking.txt").read_text().split()[0] == "GPT-OSS-120B"
         return (
             json.dumps({
@@ -471,7 +479,7 @@ def test_ask_retries_http_502_with_backoff_and_succeeds(tmp_path, monkeypatch):
     board = chess.Board()
     calls = []
 
-    def fake_request(player, prompt, timeout):
+    def fake_request(player, prompt, timeout, **kwargs):
         calls.append(timeout)
         if len(calls) == 1:
             raise urllib.error.HTTPError(
@@ -505,7 +513,7 @@ def test_ask_retries_oserror_and_http_error_as_transient(tmp_path, monkeypatch):
     board = chess.Board()
     attempts = []
 
-    def fake_request(player, prompt, timeout):
+    def fake_request(player, prompt, timeout, **kwargs):
         attempts.append(1)
         if len(attempts) == 1:
             raise OSError("connection reset")
@@ -656,3 +664,67 @@ def test_apply_effort_override_replaces_every_player():
 
     assert [player["effort"] for player in overridden] == ["medium", "medium"]
     assert [player["effort"] for player in players] == ["low", "high"]
+
+
+def test_decision_response_flags_reasoning_that_consumed_the_budget():
+    body = {
+        "choices": [{"message": {"content": ""}}],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 8192,
+            "completion_tokens_details": {"reasoning_tokens": 8192},
+        },
+    }
+
+    _, usage = series.decision_response(body)
+
+    assert usage["truncated_reasoning"] is True
+
+
+def test_decision_response_does_not_flag_a_complete_answer_as_truncated():
+    body = {
+        "choices": [{"message": {"content": '{"move":"e4"}'}}],
+        "usage": {
+            "completion_tokens": 5000,
+            "completion_tokens_details": {"reasoning_tokens": 4992},
+        },
+    }
+
+    raw, usage = series.decision_response(body)
+
+    assert raw == '{"move":"e4"}'
+    assert usage["truncated_reasoning"] is False
+
+
+def test_ask_retries_with_a_larger_budget_after_truncated_reasoning(tmp_path, monkeypatch):
+    """Empty content with reasoning == completion_tokens means the budget ran out."""
+    board = chess.Board()
+    budgets = []
+
+    def fake_request(player, prompt, timeout, max_tokens=None):
+        budgets.append(max_tokens)
+        if len(budgets) == 1:
+            return "", {"completion_tokens": max_tokens,
+                        "reasoning_tokens": max_tokens,
+                        "truncated_reasoning": True}
+        return (
+            json.dumps({
+                "move": "Nf3",
+                "candidate_moves": ["Nf3"],
+                "rationale": "Develops.",
+                "expected_reply": "Nf6",
+            }),
+            {"completion_tokens": 1200, "reasoning_tokens": 1100,
+             "truncated_reasoning": False},
+        )
+
+    monkeypatch.setattr(series, "request_decision", fake_request)
+    monkeypatch.setattr(series.time, "sleep", lambda s: None)
+
+    decision = series.ask(series.PLAYERS["gpt-oss"], board, [],
+                          tmp_path / "log.txt", tmp_path / "decisions.jsonl")
+
+    assert decision["move"] == "Nf3"
+    assert budgets == [series.DEFAULT_MAX_TOKENS, series.DEFAULT_MAX_TOKENS * 2]
+    log = (tmp_path / "log.txt").read_text()
+    assert "truncated" in log.lower()
