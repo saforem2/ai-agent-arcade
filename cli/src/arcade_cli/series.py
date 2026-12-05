@@ -258,12 +258,19 @@ def get_inference_token():
         ) from exc
 
 
-def request_decision(player, prompt, timeout):
+# Reasoning models spend the whole completion budget on the hidden reasoning
+# channel and return content="" when it runs out; at 8192 nearly every empty
+# response we logged was reasoning_tokens == completion_tokens. 32768 leaves
+# room for the JSON answer after a full-strength think.
+DEFAULT_MAX_TOKENS = 32768
+
+
+def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS):
     body = {
         "model": player["model"],
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
-        "max_tokens": 8192,
+        "max_tokens": max_tokens,
     }
     if player.get("effort"):
         body["reasoning_effort"] = player["effort"]
@@ -286,11 +293,18 @@ def decision_response(body):
     usage = body.get("usage") or {}
     details = usage.get("completion_tokens_details") or {}
     message = body["choices"][0]["message"]
-    raw = message.get("content") or message.get("reasoning") or ""
+    content = message.get("content") or ""
+    raw = content or message.get("reasoning") or ""
+    completion = usage.get("completion_tokens")
+    reasoning = details.get("reasoning_tokens")
+    truncated = (not content.strip()) and completion is not None and (
+        reasoning is None or reasoning >= completion - 8
+    )
     return raw, {
         "prompt_tokens": usage.get("prompt_tokens"),
-        "completion_tokens": usage.get("completion_tokens"),
-        "reasoning_tokens": details.get("reasoning_tokens"),
+        "completion_tokens": completion,
+        "reasoning_tokens": reasoning,
+        "truncated_reasoning": bool(truncated),
     }
 
 
@@ -316,10 +330,16 @@ Return JSON only with these fields:
 {{"move":"<legal SAN>","candidate_moves":["<up to 3 legal SAN moves>"],"rationale":"<one concise sentence explaining the choice>","expected_reply":"<one likely legal reply or empty string>"}}
 This is a concise self-reported rationale, not hidden chain-of-thought."""
     last_raw = ""
+    max_tokens = DEFAULT_MAX_TOKENS
+    truncated = False  # set by the previous attempt; drives the next prompt
     for attempt in range(1, 4):
         prompt = base_prompt
         if attempt > 1:
-            prompt += "\nYour previous response was invalid. Copy exactly one token from the legal SAN list."
+            if truncated:
+                prompt += ("\nYour previous response exhausted the token budget before you "
+                           "emitted any JSON. Think more briefly, then output ONLY the JSON object.")
+            else:
+                prompt += "\nYour previous response was invalid. Copy exactly one token from the legal SAN list."
             # Back off so a transient 502 / rate-limit / cold-start doesn't
             # burn all 3 attempts against the same window. Kept short so a
             # healthy retry still lands in seconds, not minutes.
@@ -328,7 +348,8 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
             time.sleep(backoff)
         append(log, f"Ply {len(moves) + 1}: thinking (attempt {attempt})")
         try:
-            raw, usage = request_decision(player, prompt, timeout=180)
+            raw, usage = request_decision(player, prompt, timeout=180,
+                                          max_tokens=max_tokens)
         except (subprocess.TimeoutExpired, TimeoutError, urllib.error.URLError,
                 urllib.error.HTTPError, OSError) as exc:
             # HTTPError is a URLError subclass but listed explicitly so a
@@ -342,6 +363,15 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
             # response shouldn't kill the game on first contact.
             append(log, f"unexpected error on attempt {attempt}: {type(exc).__name__}: {exc}")
             last_raw = str(exc)
+            continue
+        truncated = bool(usage.get("truncated_reasoning"))
+        if truncated:
+            budget = usage.get("completion_tokens")
+            reasoning = usage.get("reasoning_tokens")
+            append(log, f"response truncated: reasoning consumed the {budget}-token budget (reasoning_tokens={reasoning}); retrying with a larger budget")
+            max_tokens = min(max_tokens * 2, 65536)
+            last_raw = raw or last_raw
+            # fall through to next attempt with the bigger budget
             continue
         append(log, f"response: {raw or '(empty)'}")
         last_raw = raw or last_raw
