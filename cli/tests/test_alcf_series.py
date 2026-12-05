@@ -320,6 +320,9 @@ def test_reset_live_archives_an_interrupted_game_then_clears_it(tmp_path):
     (live / "moves.txt").write_text("e4 e5\n")
     (live / "decision_log.jsonl").write_text('{"ply": 1}\n')
     (live / "series-runner.log").write_text("GAME 1/1\n")
+    (live / "white-model.log").write_text("ply 1 thinking (attempt 1)\n")
+    (live / "black-model.log").write_text("ply 2 thinking (attempt 1)\n")
+    (live / "stage_log.txt").write_text("1796000000\tWHITE\t1\te4\n")
 
     saved = series.reset_live(live)
 
@@ -328,6 +331,11 @@ def test_reset_live_archives_an_interrupted_game_then_clears_it(tmp_path):
     assert (live / "moves.txt").read_text().strip() == ""
     assert not (live / "decision_log.jsonl").read_text().strip()
     assert not (live / "pending.txt").exists()
+    # per-attempt model logs survive so a stall can be diagnosed post-mortem
+    assert (saved / "white-model.log").read_text().startswith("ply 1")
+    assert (saved / "black-model.log").read_text().startswith("ply 2")
+    assert (saved / "stage_log.txt").read_text().strip().endswith("e4")
+    assert (live / "white-model.log").read_text() == ""
 
 
 def test_reset_live_on_an_empty_directory_archives_nothing(tmp_path):

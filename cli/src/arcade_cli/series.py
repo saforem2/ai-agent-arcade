@@ -260,9 +260,9 @@ def get_inference_token():
 
 # Reasoning models spend the whole completion budget on the hidden reasoning
 # channel and return content="" when it runs out; at 8192 nearly every empty
-# response we logged was reasoning_tokens == completion_tokens. 32768 leaves
-# room for the JSON answer after a full-strength think.
-DEFAULT_MAX_TOKENS = 32768
+# response we logged was reasoning_tokens == completion_tokens. Start at 65536:
+# even on 2026-12-05 a 32768 budget was exhausted in a deep endgame.
+DEFAULT_MAX_TOKENS = 65536
 
 
 def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS):
@@ -369,7 +369,7 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
             budget = usage.get("completion_tokens")
             reasoning = usage.get("reasoning_tokens")
             append(log, f"response truncated: reasoning consumed the {budget}-token budget (reasoning_tokens={reasoning}); retrying with a larger budget")
-            max_tokens = min(max_tokens * 2, 65536)
+            max_tokens = min(max_tokens * 2, 131072)
             last_raw = raw or last_raw
             # fall through to next attempt with the bigger budget
             continue
@@ -687,7 +687,10 @@ RESET_TRUNCATE = (
 # series-summary.json intentionally kept: pairing tally survives reset/retry
 # via _load_persisted_summary in run_series. Do not re-add it here.
 RESET_UNLINK = ("pending.txt", "thinking.txt")
-RESET_PRESERVE = ("moves.txt", "decision_log.jsonl", "names.txt", "series-runner.log", "fen.txt")
+RESET_PRESERVE = (
+    "moves.txt", "decision_log.jsonl", "names.txt", "series-runner.log", "fen.txt",
+    "white-model.log", "black-model.log", "stage_log.txt", "chat.log",
+)
 
 
 def abandon_live_matches(reason="reset"):
