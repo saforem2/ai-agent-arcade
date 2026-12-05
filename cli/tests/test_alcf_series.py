@@ -728,3 +728,46 @@ def test_ask_retries_with_a_larger_budget_after_truncated_reasoning(tmp_path, mo
     assert budgets == [series.DEFAULT_MAX_TOKENS, series.DEFAULT_MAX_TOKENS * 2]
     log = (tmp_path / "log.txt").read_text()
     assert "truncated" in log.lower()
+
+
+def test_reset_live_counts_the_abandoned_match_in_the_summary(tmp_path, monkeypatch):
+    """A manual reset (TUI 'R') bumps the persisted abandoned tally, and a later
+    in-process summary write doesn't knock it back down."""
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "moves.txt").write_text("e4 e5\n")
+    (live / "series-summary.json").write_text(json.dumps({
+        "games_requested": 50, "games_complete": 0, "wins": {"A": 0, "B": 0},
+        "draws": 0, "abandoned": 1, "matches": [], "standings": "No games complete yet.",
+    }))
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset": [])
+
+    saved = series.reset_live(live)
+
+    assert saved is not None
+    data = json.loads((live / "series-summary.json").read_text())
+    assert data["abandoned"] == 2
+
+    # A runner-side write keeps the higher of the two counters.
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}], failures=0)
+    data = json.loads((live / "series-summary.json").read_text())
+    assert data["abandoned"] == 2
+
+
+def test_reset_live_without_summary_file_is_not_fatal(tmp_path, monkeypatch):
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "moves.txt").write_text("e4\n")
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset": [])
+    assert series.reset_live(live) is not None
+    assert not (live / "series-summary.json").exists()
+
+
+def test_start_match_seats_no_host(monkeypatch, tmp_path):
+    """Unattended series runs must not claim a host agent: nothing can answer the poke."""
+    captured = []
+    class R: stdout = "match-001"
+    monkeypatch.setattr(series, "run", lambda args, env=None: captured.append(args) or R())
+    monkeypatch.setattr(series, "ROOT", tmp_path)
+    series.start_match(tmp_path, {"name": "White"}, {"name": "Black"})
+    assert "--host" not in captured[0]

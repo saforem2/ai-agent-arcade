@@ -26,6 +26,7 @@ frames/
 # Live runtime (ephemeral — archived into games/ on completion)
 .ai-agent-arcade/
 tasks/
+.hermes/
 
 # Archived matches (reproducible via `uvx ai-agent-arcade --games N`)
 # Keep curated fixtures: match-009 (README verify + GIF) and match-171
