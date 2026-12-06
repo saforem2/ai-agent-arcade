@@ -303,6 +303,7 @@ def test_parse_decision_still_rejects_unusable_responses(raw):
 def test_ask_reports_the_last_raw_response_when_every_attempt_fails(tmp_path, monkeypatch):
     """The old error named only the player, so the actual model output was lost."""
     monkeypatch.setattr(series, "request_decision", lambda *a, **k: ("no json here", {}))
+    monkeypatch.setattr(series.time, "sleep", lambda s: None)
     board = chess.Board()
     log = tmp_path / "log.txt"
 
@@ -462,6 +463,7 @@ def test_ask_records_thinking_seconds_and_cleans_up_thinking_file(tmp_path, monk
 def test_ask_removes_thinking_file_when_every_attempt_fails(tmp_path, monkeypatch):
     """Otherwise a dead runner leaves the TUI clock climbing forever."""
     monkeypatch.setattr(series, "request_decision", lambda *a, **k: ("no json", {}))
+    monkeypatch.setattr(series.time, "sleep", lambda s: None)
 
     with __import__("pytest").raises(RuntimeError):
         series.ask(

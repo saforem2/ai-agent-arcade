@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -277,6 +278,18 @@ DEFAULT_MAX_TOKENS = 65536
 # abandoned 46 of 50 series games on 2026-12-06. Keep it generous but finite.
 DEFAULT_REQUEST_TIMEOUT = 900
 
+# Upstream (e.g. alcf-minerva) sheds load with bursty 502s. Short 2s/4s naps put
+# all retries inside the same congestion window, so use a growing backoff with
+# jitter and more attempts for transport errors. All failure modes share this
+# attempt budget; the count is surfaced in the error message.
+TRANSIENT_MAX_ATTEMPTS = 5
+TRANSIENT_BACKOFF_BASE = 15  # seconds; retry n (0-based) sleeps min(300, base * 2**n) + jitter
+
+
+def _transient_backoff(retry_index):
+    """Delay before retry `retry_index` (0-based: first retry after attempt 1 uses 0)."""
+    return min(300, TRANSIENT_BACKOFF_BASE * (2 ** retry_index)) + random.uniform(0, 5)
+
 
 def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS):
     body = {
@@ -345,7 +358,8 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
     last_raw = ""
     max_tokens = DEFAULT_MAX_TOKENS
     truncated = False  # set by the previous attempt; drives the next prompt
-    for attempt in range(1, 4):
+    max_attempts = TRANSIENT_MAX_ATTEMPTS
+    for attempt in range(1, max_attempts + 1):
         prompt = base_prompt
         if attempt > 1:
             if truncated:
@@ -353,11 +367,10 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
                            "emitted any JSON. Think more briefly, then output ONLY the JSON object.")
             else:
                 prompt += "\nYour previous response was invalid. Copy exactly one token from the legal SAN list."
-            # Back off so a transient 502 / rate-limit / cold-start doesn't
-            # burn all 3 attempts against the same window. Kept short so a
-            # healthy retry still lands in seconds, not minutes.
-            backoff = min(30, 2 ** (attempt - 1))
-            append(log, f"backoff: sleeping {backoff}s before attempt {attempt}")
+            # Longer backoff with jitter so retries don't land inside the same
+            # upstream congestion window (observed: bursts of 502s).
+            backoff = _transient_backoff(attempt - 2)
+            append(log, f"backoff: sleeping {backoff:.1f}s before attempt {attempt}")
             time.sleep(backoff)
         append(log, f"Ply {len(moves) + 1}: thinking (attempt {attempt})")
         try:
@@ -407,7 +420,7 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
         append(log, f"unparseable response on attempt {attempt}: {' '.join((raw or '(empty response)').split())[:300]}")
     detail = " ".join((last_raw or "(empty response)").split())[:300]
     raise RuntimeError(
-        f"{player['name']} did not return legal SAN after 3 attempts; last response: {detail}"
+        f"{player['name']} did not return legal SAN after {max_attempts} attempts; last response: {detail}"
     )
 
 
