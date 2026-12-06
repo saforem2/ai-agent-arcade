@@ -815,3 +815,44 @@ def test_runner_stops_after_consecutive_failures(tmp_path, monkeypatch):
     log = (live / "series-runner.log").read_text()
     assert "STOPPING after 2 consecutive abandoned games" in log
     assert log.count("ABANDONED after retries") == 2
+
+
+def test_load_config_reads_timeout_seconds(tmp_path):
+    config = tmp_path / "match.toml"
+    config.write_text('''
+version = 1
+[players.one]
+name = "One"
+harness = "openai"
+base_url = "http://localhost:8000/v1"
+model = "one"
+timeout_seconds = 900
+[players.two]
+name = "Two"
+harness = "openai"
+base_url = "http://localhost:9000/v1"
+model = "two"
+''')
+    players = series.load_players(config)
+    assert players[0]["request_timeout"] == 900.0
+    assert players[1]["request_timeout"] is None
+
+
+def test_load_config_rejects_non_positive_timeout(tmp_path):
+    config = tmp_path / "match.toml"
+    config.write_text('''
+version = 1
+[players.one]
+name = "One"
+harness = "openai"
+base_url = "http://localhost:8000/v1"
+model = "one"
+timeout_seconds = 0
+[players.two]
+name = "Two"
+harness = "openai"
+base_url = "http://localhost:9000/v1"
+model = "two"
+''')
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        series.load_players(config)
