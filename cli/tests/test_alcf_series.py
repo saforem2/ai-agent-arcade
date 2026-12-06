@@ -215,7 +215,7 @@ def test_ask_retries_timeout_and_records_reasoning_usage(tmp_path, monkeypatch):
     )
 
     assert decision["move"] == "Nf3"
-    assert calls == [180, 180]
+    assert calls == [series.DEFAULT_REQUEST_TIMEOUT, series.DEFAULT_REQUEST_TIMEOUT]
     row = json.loads(decision_log.read_text())
     assert row["reasoning_tokens"] == 23
     assert row["rationale"] == "Develops and controls e5."
@@ -501,7 +501,7 @@ def test_ask_retries_http_502_with_backoff_and_succeeds(tmp_path, monkeypatch):
 
     decision = series.ask(series.PLAYERS["gpt-oss"], board, [], tmp_path / "log.txt", tmp_path / "decisions.jsonl")
     assert decision["move"] == "Nf3"
-    assert calls == [180, 180]
+    assert calls == [series.DEFAULT_REQUEST_TIMEOUT, series.DEFAULT_REQUEST_TIMEOUT]
     log = (tmp_path / "log.txt").read_text().lower()
     assert "502" in log or "bad gateway" in log
     assert "backoff" in log
@@ -771,3 +771,47 @@ def test_start_match_seats_no_host(monkeypatch, tmp_path):
     monkeypatch.setattr(series, "ROOT", tmp_path)
     series.start_match(tmp_path, {"name": "White"}, {"name": "Black"})
     assert "--host" not in captured[0]
+
+
+def test_start_match_omits_host_and_runner_uses_config_timeout(tmp_path, monkeypatch):
+    captured = []
+    class R: stdout = "ok"
+    monkeypatch.setattr(series, "run", lambda args, env=None, **kw: captured.append(args) or R())
+    series.start_match(tmp_path, {"name": "White"}, {"name": "Black"})
+    assert "--host" not in captured[0]
+
+
+def test_runner_stops_after_consecutive_failures(tmp_path, monkeypatch):
+    """A run of abandoned games trips the circuit breaker instead of grinding on."""
+    live = tmp_path / "live"
+    (live / "logs").mkdir(parents=True)
+    root = tmp_path / "root"
+    (root / "games/chess").mkdir(parents=True)
+    monkeypatch.setattr(series, "ROOT", root)
+    monkeypatch.setattr(series, "resolve_root", lambda live=None: root)
+    (live / "moves.txt").write_text("")
+    (live / "fen.txt").write_text(chess.Board().fen())
+    (live / "names.txt").write_text("A B\n")
+    (live / "series.txt").write_text("1\n")
+    (live / "results.txt").write_text("")
+    (live / "series-runner.log").write_text("")
+    monkeypatch.setattr(series, "reset_live", lambda live, reason="manual reset": None)
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="": ["match-001"])
+    monkeypatch.setattr(series, "write_summary", lambda *a, **k: None)
+    monkeypatch.setattr(series, "existing_series_rows", lambda n: [])
+    monkeypatch.setattr(series, "next_match_number", lambda: 1)
+
+    def fake_play_one(live, game_index, games_requested, white, black, series_log, resume_live=False):
+        raise series.GameFailed(game_index, RuntimeError("timed out"))
+    monkeypatch.setattr(series, "play_one", fake_play_one)
+
+    import sys
+    orig = sys.argv[:]
+    try:
+        sys.argv = ["series", "--games", "6", "--live-dir", str(live), "--max-consecutive-failures", "2"]
+        series.run_series()
+    finally:
+        sys.argv = orig
+    log = (live / "series-runner.log").read_text()
+    assert "STOPPING after 2 consecutive abandoned games" in log
+    assert log.count("ABANDONED after retries") == 2

@@ -7,6 +7,7 @@ base_url = "http://127.0.0.1:8765/v1"
 model = "alcf-minerva/inkling-2"
 api_key_env = "LLM_ROSETTA_API_KEY"
 effort = "medium"
+timeout_seconds = 900
 
 [players.two]
 name = "ERGO"
@@ -15,3 +16,4 @@ base_url = "http://127.0.0.1:8765/v1"
 model = "alcf-minerva/ergo"
 api_key_env = "LLM_ROSETTA_API_KEY"
 effort = "medium"
+timeout_seconds = 900

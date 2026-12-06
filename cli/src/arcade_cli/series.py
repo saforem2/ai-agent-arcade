@@ -109,6 +109,14 @@ def load_players(config_path=None):
             api_key = os.environ.get(raw["api_key_env"])
             if not api_key:
                 raise ValueError(f"player {key}: environment variable {raw['api_key_env']} is not set")
+        timeout = raw.get("timeout_seconds", raw.get("timeout"))
+        if timeout is not None:
+            try:
+                timeout = float(timeout)
+            except (TypeError, ValueError):
+                raise ValueError(f"player {key}: timeout_seconds must be a number") from None
+            if timeout <= 0:
+                raise ValueError(f"player {key}: timeout_seconds must be positive")
         players.append({
             "name": raw["name"],
             "harness": harness,
@@ -116,6 +124,7 @@ def load_players(config_path=None):
             "model": raw["model"],
             "effort": raw.get("effort"),
             "api_key": api_key,
+            "request_timeout": timeout,
         })
     return players
 
@@ -264,6 +273,10 @@ def get_inference_token():
 # even on 2026-12-05 a 32768 budget was exhausted in a deep endgame.
 DEFAULT_MAX_TOKENS = 65536
 
+# ERGO routinely needs minutes per move in the endgame; a 180s socket timeout
+# abandoned 46 of 50 series games on 2026-12-06. Keep it generous but finite.
+DEFAULT_REQUEST_TIMEOUT = 900
+
 
 def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS):
     body = {
@@ -348,8 +361,11 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
             time.sleep(backoff)
         append(log, f"Ply {len(moves) + 1}: thinking (attempt {attempt})")
         try:
-            raw, usage = request_decision(player, prompt, timeout=180,
-                                          max_tokens=max_tokens)
+            raw, usage = request_decision(
+                player, prompt,
+                timeout=player.get("request_timeout") or DEFAULT_REQUEST_TIMEOUT,
+                max_tokens=max_tokens,
+            )
         except (subprocess.TimeoutExpired, TimeoutError, urllib.error.URLError,
                 urllib.error.HTTPError, OSError) as exc:
             # HTTPError is a URLError subclass but listed explicitly so a
@@ -722,7 +738,7 @@ def abandon_live_matches(reason="reset"):
     return abandoned
 
 
-def reset_live(live):
+def reset_live(live, reason="manual reset"):
     """Abandon whatever is in ``live`` and return to a clean pre-game state.
 
     An interrupted game is evidence, so the partial transcript is copied to
@@ -744,7 +760,7 @@ def reset_live(live):
             source = live / name
             if source.exists():
                 shutil.copy2(source, saved / name)
-        (saved / "reason.txt").write_text(f"abandoned at ply {len(moves)} by --reset\n")
+        (saved / "reason.txt").write_text(f"abandoned at ply {len(moves)}: {reason}\n")
     for name in RESET_TRUNCATE:
         path = live / name
         if path.exists():
@@ -815,6 +831,12 @@ def parse_args():
         "--reset",
         action="store_true",
         help="abandon an interrupted live game (kept under abandoned/) and start clean",
+    )
+    parser.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=3,
+        help="stop the series after this many games in a row are abandoned (0 disables the breaker)",
     )
     parser.add_argument(
         "--continue-on-failure",
@@ -901,6 +923,8 @@ def run_series():
         append(series_log, f"EFFORT override: {args.effort} (replaces config for this run)")
     resume_live = args.resume_live
     failures = 0
+    consecutive_failures = 0
+    max_consecutive = getattr(args, "max_consecutive_failures", 3)
     for game_index in range(args.start_index, args.games + 1):
         if game_index % 2:
             white, black = players
@@ -911,10 +935,12 @@ def run_series():
                 live_dir, game_index, args.games, white, black, series_log,
                 resume_live=resume_live,
             ))
+            consecutive_failures = 0
         except GameFailed as exc:
             if not getattr(args, "continue_on_failure", True):
                 raise
             failures += 1
+            consecutive_failures += 1
             # Abandon this game's match.json so the next arcade start isn't
             # blocked by a still-live record, keep the partial transcript for
             # forensics, and advance to the next match-NNN.
@@ -925,7 +951,7 @@ def run_series():
             # Reset live dir for next game, preserving what failed for debugging
             saved = None
             try:
-                saved = reset_live(live_dir)
+                saved = reset_live(live_dir, reason=f"game failed: {exc.cause}")
             except Exception as reset_exc:  # noqa: BLE001 - best-effort cleanup
                 append(series_log, f"  (reset after failure also failed: {reset_exc})")
             if saved:
@@ -933,6 +959,10 @@ def run_series():
             # Don't count this game as completed; write summary from real results.
             write_summary(summary, completed, args.games, players, failures=failures)
             resume_live = False
+            if max_consecutive and consecutive_failures >= max_consecutive:
+                append(series_log, f"STOPPING after {consecutive_failures} consecutive abandoned games (--max-consecutive-failures={max_consecutive})")
+                print(f"stopping series after {consecutive_failures} consecutive abandoned games", file=sys.stderr)
+                break
             continue
         resume_live = False
         write_summary(summary, completed, args.games, players, failures=failures)
