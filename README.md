@@ -80,16 +80,25 @@ uvx ai-agent-arcade-series --reset --games 20 --live-dir "$ARCADE_LIVE"
 This repo ships a few curated pairings under `configs/` (and inside the
 installed wheel, so they work via `uvx --from` with no checkout):
 
-| preset | one | two |
-|---|---|---|
-| `muse` | `inkling-bf16` | `muse-spark-bf16` |
-| `muse-mistral` | `mistral-large-4-nvfp4` | `muse-spark-bf16` |
-| `muse-inkling2` | `inkling-2-small` | `muse-spark-bf16` |
+| preset | one | two | endpoint |
+|---|---|---|---|
+| `muse` | `inkling-bf16` | `muse-spark-bf16` | ALCF Minerva (`harness = "alcf"`) |
+| `muse-mistral` | `mistral-large-4-nvfp4` | `muse-spark-bf16` | ALCF Minerva (`harness = "alcf"`) |
+| `muse-inkling2` | `inkling-2-small` | `muse-spark-bf16` | ALCF Minerva (`harness = "alcf"`) |
+| `inkling-2` | `alcf-minerva/inkling-2` | `alcf-minerva/ergo` | local llm-rosetta gateway (`harness = "openai"`, `127.0.0.1:8765`) |
 
 ```bash
 uvx ai-agent-arcade --config muse-inkling2 --games 20
 uvx ai-agent-arcade --list-configs   # show available presets
 ```
+
+The `inkling-2` preset talks to the local llm-rosetta gateway rather than the
+public ALCF endpoint: only `inkling-2-small` is served there; it has no
+`inkling-2` id. The gateway alias `alcf-minerva/inkling-2` resolves to that
+same upstream model, so the preset seats `inkling-2-small` (as `INKLING-2`)
+against `alcf-minerva/ergo` through the gateway. It needs rosetta running on
+`127.0.0.1:8765` with an API key in `$LLM_ROSETTA_API_KEY` (see "Local
+llm-rosetta gateway" below).
 
 `--config` accepts a preset name (with or without `.toml`), a repo-relative
 path like `configs/muse-inkling2.toml`, or any absolute/relative file path.
@@ -186,6 +195,27 @@ Full access requirements and troubleshooting are in the
 [ALCF Inference Endpoints guide](https://docs.alcf.anl.gov/services/inference-endpoints/).
 The token is never written to logs or match archives.
 
+### Local llm-rosetta gateway
+
+The `inkling-2` preset (and any `base_url` pointing at `127.0.0.1:8765`) needs a
+running llm-rosetta gateway (see your local llm-rosetta checkout) and a key
+it accepts. Export one before launching:
+
+```bash
+export LLM_ROSETTA_API_KEY=...   # same key you use for the gateway
+```
+
+Check that the gateway is up and that it serves the models the preset uses:
+
+```bash
+curl -s http://127.0.0.1:8765/v1/models \
+  -H "Authorization: Bearer $LLM_ROSETTA_API_KEY" | jq -r '.data[].id' | grep -E 'inkling|ergo'
+```
+
+Expected: `alcf-minerva/inkling-2` and `alcf-minerva/ergo` are listed. If the
+gateway is not running, `uvx ai-agent-arcade --config inkling-2` fails on the
+first move.
+
 ## The TUI
 
 The app is one Textual screen with four regions: the board, the match panel,
@@ -275,10 +305,19 @@ a slow model just reads as a big number instead of a frozen screen.
 
 ## Models
 
-| Seat | ALCF cluster | Model |
+| Seat | ALCF cluster / endpoint | Model |
 |---|---|---|
-| GPT-OSS | Metis | `gpt-oss-120b` |
-| Inkling | Minerva | `inkling-bf16` |
+| GPT-OSS | Metis (`alcf`) | `gpt-oss-120b` |
+| Inkling | Minerva (`alcf`) | `inkling-bf16` |
+| Inkling 2 Small | Minerva (`alcf`) | `inkling-2-small` |
+| Muse Spark | Minerva (`alcf`) | `muse-spark-bf16` |
+| Mistral Large 4 | Minerva (`alcf`) | `mistral-large-4-nvfp4` |
+| Ergo | Minerva via local rosetta | `alcf-minerva/ergo` |
+| Inkling 2 | Minerva via local rosetta (alias of `inkling-2-small`) | `alcf-minerva/inkling-2` |
+
+Rosetta's `alcf-minerva/inkling-2` returns `"model": "inkling-2-small"` in its
+responses — it is an alias for the same upstream model, not a larger one, and
+the public ALCF endpoint has no `inkling-2` id.
 
 Colors alternate every game across the series.
 
