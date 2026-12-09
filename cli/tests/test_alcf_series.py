@@ -639,8 +639,8 @@ def test_run_series_continues_after_one_game_failure(tmp_path, monkeypatch):
     (live / "series.txt").write_text("1\n")
     (live / "results.txt").write_text("")
     (live / "series-runner.log").write_text("")
-    monkeypatch.setattr(series, "reset_live", lambda live: None)
-    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="": ["match-001"])
+    monkeypatch.setattr(series, "reset_live", lambda live, reason="manual reset", players=None: None)
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="", root=None: ["match-001"])
     monkeypatch.setattr(series, "write_summary", lambda *a, **k: None)
     # Make play_one succeed on second game, fail on first
     calls = []
@@ -769,7 +769,7 @@ def test_reset_live_counts_the_abandoned_match_in_the_summary(tmp_path, monkeypa
         "games_requested": 50, "games_complete": 0, "wins": {"A": 0, "B": 0},
         "draws": 0, "abandoned": 1, "matches": [], "standings": "No games complete yet.",
     }))
-    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset": [])
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset", root=None: [])
 
     saved = series.reset_live(live)
 
@@ -777,8 +777,8 @@ def test_reset_live_counts_the_abandoned_match_in_the_summary(tmp_path, monkeypa
     data = json.loads((live / "series-summary.json").read_text())
     assert data["abandoned"] == 2
 
-    # A runner-side write keeps the higher of the two counters.
-    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}], failures=0)
+    # A runner-side write preserves the persisted tally.
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
     data = json.loads((live / "series-summary.json").read_text())
     assert data["abandoned"] == 2
 
@@ -787,9 +787,10 @@ def test_reset_live_without_summary_file_is_not_fatal(tmp_path, monkeypatch):
     live = tmp_path / "live"
     live.mkdir()
     (live / "moves.txt").write_text("e4\n")
-    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset": [])
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset", root=None: [])
     assert series.reset_live(live) is not None
-    assert not (live / "series-summary.json").exists()
+    data = json.loads((live / "series-summary.json").read_text())
+    assert data["abandoned"] == 1
 
 
 def test_start_match_seats_no_host(monkeypatch, tmp_path):
@@ -824,8 +825,8 @@ def test_runner_stops_after_consecutive_failures(tmp_path, monkeypatch):
     (live / "series.txt").write_text("1\n")
     (live / "results.txt").write_text("")
     (live / "series-runner.log").write_text("")
-    monkeypatch.setattr(series, "reset_live", lambda live, reason="manual reset": None)
-    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="": ["match-001"])
+    monkeypatch.setattr(series, "reset_live", lambda live, reason="manual reset", players=None: None)
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="", root=None: ["match-001"])
     monkeypatch.setattr(series, "write_summary", lambda *a, **k: None)
     monkeypatch.setattr(series, "existing_series_rows", lambda n: [])
     monkeypatch.setattr(series, "next_match_number", lambda: 1)
@@ -838,11 +839,14 @@ def test_runner_stops_after_consecutive_failures(tmp_path, monkeypatch):
     orig = sys.argv[:]
     try:
         sys.argv = ["series", "--games", "6", "--live-dir", str(live), "--max-consecutive-failures", "2"]
-        series.run_series()
+        with pytest.raises(SystemExit) as excinfo:
+            series.run_series()
     finally:
         sys.argv = orig
+    assert excinfo.value.code == 2
     log = (live / "series-runner.log").read_text()
     assert "STOPPING after 2 consecutive abandoned games" in log
+    assert "SERIES STOPPED EARLY" in log
     assert log.count("ABANDONED after retries") == 2
 
 
