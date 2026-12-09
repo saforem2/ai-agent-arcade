@@ -508,6 +508,33 @@ def test_ask_retries_http_502_with_backoff_and_succeeds(tmp_path, monkeypatch):
     assert "502" in log or "bad gateway" in log
     assert "backoff" in log
 
+def test_ask_retries_with_jittered_temperature(tmp_path, monkeypatch):
+    """Attempt 1 runs at temperature 0; retries sample a fresh temperature so a
+    reasoning path that loops past the upstream limit doesn't deterministically
+    re-run the same trajectory."""
+    board = chess.Board()
+    temps = []
+
+    def fake_request(player, prompt, timeout, **kwargs):
+        temps.append(kwargs.get("temperature"))
+        if len(temps) < 3:
+            raise OSError("upstream reset")
+        return (
+            json.dumps({"move": "Nf3", "candidate_moves": ["Nf3"],
+                        "rationale": "Develops.", "expected_reply": "Nf6"}),
+            {},
+        )
+
+    monkeypatch.setattr(series, "request_decision", fake_request)
+    monkeypatch.setattr(series.time, "sleep", lambda s: None)
+
+    series.ask(series.PLAYERS["gpt-oss"], board, [],
+               tmp_path / "log.txt", tmp_path / "decisions.jsonl")
+
+    assert temps[0] == 0.0
+    assert len(temps) == 3
+    assert temps[1] > 0.0 and temps[2] > temps[1]
+
 
 def test_ask_retries_oserror_and_http_error_as_transient(tmp_path, monkeypatch):
     """OSError / URLError / HTTPError should all be retried, not crash."""
@@ -703,7 +730,7 @@ def test_ask_retries_with_a_larger_budget_after_truncated_reasoning(tmp_path, mo
     board = chess.Board()
     budgets = []
 
-    def fake_request(player, prompt, timeout, max_tokens=None):
+    def fake_request(player, prompt, timeout, max_tokens=None, temperature=0.0):
         budgets.append(max_tokens)
         if len(budgets) == 1:
             return "", {"completion_tokens": max_tokens,

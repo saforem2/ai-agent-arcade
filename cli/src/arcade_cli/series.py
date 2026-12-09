@@ -285,17 +285,30 @@ DEFAULT_REQUEST_TIMEOUT = 900
 TRANSIENT_MAX_ATTEMPTS = 5
 TRANSIENT_BACKOFF_BASE = 15  # seconds; retry n (0-based) sleeps min(300, base * 2**n) + jitter
 
+# Sampling per attempt. Attempt 1 stays deterministic (temperature 0); retries
+# draw fresh temperatures so a stuck reasoning trajectory re-rolls instead of
+# re-walking the same 300s+ path into the upstream timeout.
+RETRY_TEMPERATURE_BASE = 0.4
+RETRY_TEMPERATURE_STEP = 0.3
+RETRY_TEMPERATURE_MAX = 1.0
+
 
 def _transient_backoff(retry_index):
     """Delay before retry `retry_index` (0-based: first retry after attempt 1 uses 0)."""
     return min(300, TRANSIENT_BACKOFF_BASE * (2 ** retry_index)) + random.uniform(0, 5)
 
 
-def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS):
+def _retry_temperature(retry_index):
+    """Sampling temperature for retry `retry_index` (0-based)."""
+    jitter = random.uniform(0.0, 0.2)
+    return min(RETRY_TEMPERATURE_MAX, RETRY_TEMPERATURE_BASE + RETRY_TEMPERATURE_STEP * retry_index + jitter)
+
+
+def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.0):
     body = {
         "model": player["model"],
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
+        "temperature": temperature,
         "max_tokens": max_tokens,
     }
     if player.get("effort"):
@@ -361,6 +374,7 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
     max_attempts = TRANSIENT_MAX_ATTEMPTS
     for attempt in range(1, max_attempts + 1):
         prompt = base_prompt
+        temperature = 0.0 if attempt == 1 else _retry_temperature(attempt - 2)
         if attempt > 1:
             if truncated:
                 prompt += ("\nYour previous response exhausted the token budget before you "
@@ -372,12 +386,13 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
             backoff = _transient_backoff(attempt - 2)
             append(log, f"backoff: sleeping {backoff:.1f}s before attempt {attempt}")
             time.sleep(backoff)
-        append(log, f"Ply {len(moves) + 1}: thinking (attempt {attempt})")
+        append(log, f"Ply {len(moves) + 1}: thinking (attempt {attempt}, temperature {temperature:.2f})")
         try:
             raw, usage = request_decision(
                 player, prompt,
                 timeout=player.get("request_timeout") or DEFAULT_REQUEST_TIMEOUT,
                 max_tokens=max_tokens,
+                temperature=temperature,
             )
         except (subprocess.TimeoutExpired, TimeoutError, urllib.error.URLError,
                 urllib.error.HTTPError, OSError) as exc:
