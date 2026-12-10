@@ -224,23 +224,30 @@ def macos_appearance() -> str | None:
     return "light"
 
 
-def detect_appearance() -> str:
-    """'light' or 'dark', best effort: macOS appearance, then COLORFGBG, then OSC 11."""
+def detect_appearance(*, probe: bool = False) -> str:
+    """'light' or 'dark', best effort: macOS appearance, then COLORFGBG, then OSC 11.
+
+    ``probe=True`` additionally asks the terminal via OSC 11. Only the startup
+    path passes True: the probe puts the tty in raw mode and reads it directly,
+    so it must not run while the TUI owns the terminal. Runtime polling calls
+    this with the default ``probe=False`` and only ever sees macOS/COLORFGBG.
+    """
     mac = macos_appearance()
     if mac is not None:
         return mac
     colorfgbg = _colorfgbg_is_light()
     if colorfgbg is not None:
         return "light" if colorfgbg else "dark"
-    probed = query_terminal_background()
-    if probed is not None:
-        return "light" if _luminance(*probed) > 0.5 else "dark"
+    if probe:
+        probed = query_terminal_background()
+        if probed is not None:
+            return "light" if _luminance(*probed) > 0.5 else "dark"
     return "dark"
 
 
 def detect_ansi_theme() -> str:
     """Return ``ansi-light`` on a light terminal, else ``ansi-dark``."""
-    return "ansi-light" if detect_appearance() == "light" else "ansi-dark"
+    return "ansi-light" if detect_appearance(probe=True) == "light" else "ansi-dark"
 
 
 def resolve_theme(explicit: str | None = None) -> str:

@@ -660,6 +660,52 @@ def _to_abandoned(value):
         return None
 
 
+def _reason_bucket(reason):
+    """Classify a reset reason as 'failed' (runner abandoned the game) or 'manual'."""
+    return "failed" if "game failed" in str(reason or "").lower() else "manual"
+
+
+def _pairing_names(pairing):
+    return tuple(sorted(str(name).strip().upper() for name in pairing))
+
+
+def abandoned_on_disk(root=None, pairing=None):
+    """Count abandoned matches for ``pairing`` from match.json on disk.
+
+    ``pairing`` is a list/tuple of player names (case-insensitive); ``None``
+    counts every pairing. Disk is the source of truth: the runner flips a
+    match to ``abandoned`` via ``abandon_live_matches`` before anything else,
+    so a tally rebuilt from disk can't drift, double-count a reset, or lose a
+    crash. Returns ``(failed, manual)`` or ``None`` when no games dir exists.
+    """
+    root = Path(root) if root is not None else ROOT
+    base = root / "games/chess"
+    if not base.is_dir():
+        return None
+    wanted = _pairing_names(pairing) if pairing else None
+    failed = manual = 0
+    for path in base.glob("match-*/match.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("status") != "abandoned":
+            continue
+        if wanted is not None:
+            seats = data.get("seats") or {}
+            names = tuple(sorted(
+                str((seats.get(side) or {}).get("name") or "").upper()
+                for side in ("white", "black")
+            ))
+            if names != wanted:
+                continue
+        if _reason_bucket(data.get("result")) == "failed":
+            failed += 1
+        else:
+            manual += 1
+    return failed, manual
+
+
 class _SummaryLock:
     """Advisory lock shared by every writer of series-summary.json."""
 
@@ -723,23 +769,44 @@ def write_summary(path, rows, games_requested, players=None):
     with _SummaryLock(path):
         persisted, error = _read_summary(path)
         prior_abandoned = 0
-        if persisted is not None:
-            stored = _summary_pairing(persisted)
-            if not stored or stored == pairing:
-                prior_abandoned = _to_abandoned(persisted.get("abandoned"))
-                if prior_abandoned is None:
-                    print(f"warning: {path} has a non-numeric 'abandoned' value; treating it as 0",
-                          file=sys.stderr)
-                    prior_abandoned = 0
-        # Resets that bumped the counter write the counter under the same lock,
-        # so whatever we read here is the authoritative tally.
-        abandoned = prior_abandoned
+        same_pairing = persisted is not None and (
+            not _summary_pairing(persisted) or _summary_pairing(persisted) == pairing
+        )
+        if persisted is not None and same_pairing:
+            prior_abandoned = _to_abandoned(persisted.get("abandoned"))
+            if prior_abandoned is None:
+                print(f"warning: {path} has a non-numeric 'abandoned' value; treating it as 0",
+                      file=sys.stderr)
+                prior_abandoned = 0
+        # Disk is authoritative: count matches flipped to abandoned for this
+        # pairing. Survives crashes between archive and counter bump, never
+        # double-counts a re-reset, and keeps other pairings out.
+        disk = abandoned_on_disk(pairing=pairing)
+        if disk is not None:
+            abandoned_failed, abandoned_manual = disk
+        elif same_pairing:
+            prior_failed = _to_abandoned(persisted.get("abandoned_failed")) if persisted else 0
+            prior_manual = _to_abandoned(persisted.get("abandoned_manual")) if persisted else 0
+            if prior_failed is None or prior_manual is None:
+                # Legacy summary without a split: keep the old aggregate as manual.
+                abandoned_failed, abandoned_manual = 0, prior_abandoned
+            else:
+                abandoned_failed, abandoned_manual = prior_failed, prior_manual
+        else:
+            abandoned_failed = abandoned_manual = 0
+        if same_pairing and prior_abandoned > abandoned_failed + abandoned_manual:
+            print(f"warning: {path} listed {prior_abandoned} abandoned but only "
+                  f"{abandoned_failed + abandoned_manual} abandoned match record(s) found on disk; "
+                  f"using the on-disk count", file=sys.stderr)
+        abandoned = abandoned_failed + abandoned_manual
         payload = {
             "games_requested": games_requested,
             "games_complete": len(rows),
             "wins": wins,
             "draws": draws,
             "abandoned": abandoned,
+            "abandoned_failed": abandoned_failed,
+            "abandoned_manual": abandoned_manual,
             "matches": [{"match": number, "result": result} for number, result in rows],
             "pairing": pairing,
         }
@@ -821,26 +888,13 @@ RESET_TRUNCATE = (
     "moves.txt", "fen.txt", "decision_log.jsonl", "banner.txt", "result.txt",
     "white-model.log", "black-model.log", "series-runner.log", "stage_log.txt",
 )
-# series-summary.json intentionally kept: pairing tally and abandoned counter
-# survive reset/retry via _load_persisted_summary / bump_abandoned_counter.
+# series-summary.json intentionally kept: pairing tally and abandoned counters
+# survive reset/retry via _load_persisted_summary / write_summary.
 RESET_UNLINK = ("pending.txt", "thinking.txt")
 RESET_PRESERVE = (
     "moves.txt", "decision_log.jsonl", "names.txt", "series-runner.log", "fen.txt",
     "white-model.log", "black-model.log", "stage_log.txt", "chat.log",
 )
-
-
-def _abandoned_match_count(root):
-    """Count matches the runner or a reset gave up on, for the given archive root."""
-    total = 0
-    for path in Path(root).glob("games/chess/match-*/match.json"):
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if data.get("status") == "abandoned":
-            total += 1
-    return total
 
 
 def abandon_live_matches(reason="reset", root=None):
@@ -876,14 +930,14 @@ def reset_live(live, reason="manual reset", players=None):
 
     Archived matches under ``games/`` are never touched.
 
-    A game is counted as abandoned whenever a match was actually marked
-    abandoned (or a partial transcript was preserved); the tally is written to
-    ``series-summary.json`` under the same lock the runner uses, creating the
-    file if it does not exist yet.
+    The abandoned tally is rebuilt from match.json on disk by
+    ``write_summary``; this function only flips live matches and archives the
+    transcript. A completed game's leftover ``moves.txt`` is archived for
+    forensics but never counts as abandoned.
     """
     live = Path(live)
     moves = (live / "moves.txt").read_text().split() if (live / "moves.txt").exists() else []
-    flipped = abandon_live_matches(reason=reason)
+    changed = abandon_live_matches(reason=reason)
     saved = None
     if moves:
         saved = live / "abandoned" / time.strftime("%Y%m%dT%H%M%S")
@@ -901,62 +955,50 @@ def reset_live(live, reason="manual reset", players=None):
         (live / name).unlink(missing_ok=True)
     for stale in live.glob("pending.stale.*.txt"):
         stale.unlink(missing_ok=True)
-    abandoned = len(flipped) if flipped else (1 if saved is not None else 0)
-    if abandoned:
-        bump_abandoned_counter(live / "series-summary.json", players=players, increment=abandoned)
+    if changed:
+        # A reset should be visible in the summary immediately, not only after
+        # the next game finishes. Rebuild the tally from what's on disk.
+        _sync_abandoned_summary(live / "series-summary.json", players)
     return saved
 
 
-def bump_abandoned_counter(path, players=None, increment=1):
-    """Add ``increment`` to the persisted abandoned tally.
+def _sync_abandoned_summary(path, players=None):
+    """Re-derive the abandoned tally in ``path`` from match.json records.
 
-    Creates a minimal summary when none exists so a reset before the first
-    completed game is not lost. Unreadable or malformed summaries are reported
-    on stderr instead of being silently dropped, and a missing file is created.
+    No-op when the summary can't be read or the disk scan is unavailable.
+    The pairing comes from ``players`` when given, otherwise from the summary's
+    stored ``pairing`` field (the TUI reset path has no player objects handy).
     """
     path = Path(path)
-    pairing = _pairing_of(players) if players else None
     with _SummaryLock(path):
         data, error = _read_summary(path)
-        if data is None and error is not None and not isinstance(error, FileNotFoundError):
+        if data is None:
+            if error is None or isinstance(error, FileNotFoundError):
+                return
             print(f"warning: could not read {path} ({error}); abandoned tally not updated",
                   file=sys.stderr)
-            return False
-        if data is None:
-            data = {
-                "games_requested": None,
-                "games_complete": 0,
-                "wins": {},
-                "draws": 0,
-                "matches": [],
-                "abandoned": 0,
-            }
-        else:
-            stored = _summary_pairing(data)
-            if pairing and stored and stored != pairing:
-                data = {
-                    "games_requested": data.get("games_requested"),
-                    "games_complete": 0,
-                    "wins": {},
-                    "draws": 0,
-                    "matches": [],
-                    "abandoned": 0,
-                }
-        current = _to_abandoned(data.get("abandoned"))
-        if current is None:
-            print(f"warning: {path} has a non-numeric 'abandoned' value; resetting it to 0",
-                  file=sys.stderr)
-            current = 0
-        data["abandoned"] = current + int(increment)
-        if pairing:
-            data["pairing"] = pairing
+            return
+        pairing = _pairing_of(players) if players is not None else (data.get("pairing") or _summary_pairing(data))
+        stored = _summary_pairing(data)
+        if players is not None and stored and stored != pairing:
+            return
+        if not pairing:
+            # No pairing to scope the scan to: counting every match abandoned
+            # across all pairings would misattribute other series' resets.
+            return
+        disk = abandoned_on_disk(pairing=pairing)
+        if disk is None:
+            return
+        failed, manual = disk
+        data["abandoned_failed"] = failed
+        data["abandoned_manual"] = manual
+        data["abandoned"] = failed + manual
+        data["pairing"] = pairing
         try:
             path.write_text(json.dumps(data, indent=2) + "\n")
         except OSError as exc:
             print(f"warning: could not write {path} ({exc}); abandoned tally not updated",
                   file=sys.stderr)
-            return False
-    return True
 
 
 def apply_effort_override(players, effort):
@@ -1121,7 +1163,7 @@ def run_series():
             if saved:
                 append(series_log, f"  abandoned transcript kept at {saved}")
             # Don't count this game as completed; write summary from real results.
-            # The abandoned tally was already incremented inside reset_live.
+            # The abandoned tally is rebuilt from match.json on disk in write_summary.
             write_summary(summary, completed, args.games, players)
             resume_live = False
             if max_consecutive and consecutive_failures >= max_consecutive:

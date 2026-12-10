@@ -759,28 +759,74 @@ def test_ask_retries_with_a_larger_budget_after_truncated_reasoning(tmp_path, mo
     assert "truncated" in log.lower()
 
 
-def test_reset_live_counts_the_abandoned_match_in_the_summary(tmp_path, monkeypatch):
-    """A manual reset (TUI 'R') bumps the persisted abandoned tally, and a later
-    in-process summary write doesn't knock it back down."""
+def _mark_match_abandoned(root, number, result, white="A", black="B", game="chess"):
+    match_dir = root / "games" / game / f"match-{number:03d}"
+    match_dir.mkdir(parents=True)
+    (match_dir / "match.json").write_text(json.dumps({
+        "match": number,
+        "status": "abandoned",
+        "result": result,
+        "seats": {"white": {"name": white}, "black": {"name": black}},
+    }))
+
+
+def test_write_summary_counts_abandoned_from_disk_split_by_cause(tmp_path, monkeypatch):
+    """Tally is rebuilt from match.json: runner failures and manual resets counted separately."""
+    root = tmp_path / "root"
+    live = tmp_path / "live"
+    live.mkdir()
+    _mark_match_abandoned(root, 1, "abandoned by game failed: A did not return legal SAN")
+    _mark_match_abandoned(root, 2, "abandoned by manual reset")
+    _mark_match_abandoned(root, 3, "abandoned by manual reset")
+    _mark_match_abandoned(root, 4, "abandoned by game failed: timeout", white="X", black="Y")  # other pairing
+    monkeypatch.setattr(series, "ROOT", root)
+
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
+
+    data = json.loads((live / "series-summary.json").read_text())
+    assert data["abandoned_failed"] == 1
+    assert data["abandoned_manual"] == 2
+    assert data["abandoned"] == 3
+
+    # Re-writing is idempotent: no double counting across runner calls.
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
+    data = json.loads((live / "series-summary.json").read_text())
+    assert data["abandoned"] == 3
+
+
+def test_write_summary_falls_back_to_persisted_tally_when_disk_unavailable(tmp_path, monkeypatch):
+    live = tmp_path / "live"
+    live.mkdir()
+    monkeypatch.setattr(series, "ROOT", tmp_path / "missing-root")
+    (live / "series-summary.json").write_text(json.dumps({
+        "games_requested": 50, "games_complete": 0, "wins": {"A": 0, "B": 0},
+        "draws": 0, "abandoned": 5, "abandoned_failed": 2, "abandoned_manual": 3,
+        "matches": [], "standings": "No games complete yet.",
+        "pairing": ["A", "B"],
+    }))
+
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
+
+    data = json.loads((live / "series-summary.json").read_text())
+    assert (data["abandoned_failed"], data["abandoned_manual"], data["abandoned"]) == (2, 3, 5)
+
+
+def test_reset_live_archives_but_leaves_tally_to_summary(tmp_path, monkeypatch):
+    """A reset archives the transcript and flips live matches; the on-disk match
+    records are what the abandoned tally is built from."""
+    root = tmp_path / "root"
     live = tmp_path / "live"
     live.mkdir()
     (live / "moves.txt").write_text("e4 e5\n")
-    (live / "series-summary.json").write_text(json.dumps({
-        "games_requested": 50, "games_complete": 0, "wins": {"A": 0, "B": 0},
-        "draws": 0, "abandoned": 1, "matches": [], "standings": "No games complete yet.",
-    }))
-    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset", root=None: [])
+    monkeypatch.setattr(series, "ROOT", root)
+    monkeypatch.setattr(series, "abandon_live_matches",
+                        lambda reason="reset", root=None: ["match-001"])
 
     saved = series.reset_live(live)
 
     assert saved is not None
-    data = json.loads((live / "series-summary.json").read_text())
-    assert data["abandoned"] == 2
-
-    # A runner-side write preserves the persisted tally.
-    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
-    data = json.loads((live / "series-summary.json").read_text())
-    assert data["abandoned"] == 2
+    assert not (live / "series-summary.json").exists()
+    assert "e4" in (saved / "moves.txt").read_text()
 
 
 def test_reset_live_without_summary_file_is_not_fatal(tmp_path, monkeypatch):
@@ -789,8 +835,8 @@ def test_reset_live_without_summary_file_is_not_fatal(tmp_path, monkeypatch):
     (live / "moves.txt").write_text("e4\n")
     monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset", root=None: [])
     assert series.reset_live(live) is not None
-    data = json.loads((live / "series-summary.json").read_text())
-    assert data["abandoned"] == 1
+    # Tally is rebuilt from match.json at summary-write time, not during reset.
+    assert not (live / "series-summary.json").exists()
 
 
 def test_start_match_seats_no_host(monkeypatch, tmp_path):

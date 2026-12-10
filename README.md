@@ -65,7 +65,15 @@ Reset never deletes evidence. The partial transcript (moves, decisions, names,
 FEN, runner log) is copied to `<live-dir>/abandoned/<timestamp>/` with a
 `reason.txt` first, and completed archives under `games/` are untouched. The
 orphaned match record is flipped from `live` to `abandoned` so the next game
-is not blocked by `match-NNN is still live`. The headless runner takes the
+is not blocked by `match-NNN is still live`.
+
+The series summary counts abandoned games from the match records on disk, split
+by cause: `abandoned_failed` (a game the runner gave up on after repeated bad
+or failed moves) and `abandoned_manual` (you pressed `R` / used `--reset`).
+`abandoned` is the sum. `games/` is the source of truth — the number survives
+resets, crashes, and re-runs, and a leftover `moves.txt` from a *completed*
+game never counts.
+
 The headless runner takes the same flag:
 
 ```bash
