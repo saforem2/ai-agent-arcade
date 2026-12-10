@@ -535,6 +535,10 @@ class ArcadeApp(App):
         except Exception as exc:
             self.notify(str(exc), severity="error")
             return
+        self._theme_locked = True  # explicit choice: stop following the system appearance
+        self._theme_appearance = "light" if name.endswith("light") else "dark"
+        self.is_light = name.endswith("light")
+        self.refresh_state()
         self.notify(f"Theme {name}")
 
     def __init__(
@@ -550,11 +554,13 @@ class ArcadeApp(App):
         effort: str | None = None,
     ):
         super().__init__()
+        self._theme_locked = bool(theme) or bool(os.environ.get("ARCADE_THEME"))
         if themes.HAS_THEME_SUPPORT:
             for bundled in themes.ALL_THEMES:
                 self.register_theme(bundled)
             self.theme = themes.resolve_theme(theme)
         self.is_light = str(getattr(self, "theme", "") or "").endswith("light")
+        self._theme_appearance = "light" if self.is_light else "dark"
         self.effort = effort
         self.live = live.resolve()
         self.games = games
@@ -591,6 +597,8 @@ class ArcadeApp(App):
         if self.run_matches:
             self.start_runner()
         self.set_interval(0.5, self.refresh_state)
+        if not self._theme_locked:
+            self.set_interval(5.0, self._follow_system_theme)
 
     def start_runner(self) -> None:
         command = [
@@ -773,6 +781,30 @@ class ArcadeApp(App):
 
     def on_unmount(self) -> None:
         self.stop_runner()
+
+    def _follow_system_theme(self) -> None:
+        """Flip the palette when the OS light/dark appearance flips.
+
+        Only active when the user did not pin a theme via --theme/ARCADE_THEME.
+        """
+        detect = getattr(themes, "detect_appearance", None)
+        if detect is None:
+            return
+        try:
+            current = detect()
+        except Exception:
+            return
+        if current == getattr(self, "_theme_appearance", None):
+            return
+        self._theme_appearance = current
+        want = "ansi-light" if current == "light" else "ansi-dark"
+        try:
+            self.theme = want
+        except Exception:
+            return
+        self.is_light = current == "light"
+        self.refresh_state()
+        self.notify(f"Following system appearance: {current}")
 
     def refresh_state(self) -> None:
         names = read_text(self.live / "names.txt").split()

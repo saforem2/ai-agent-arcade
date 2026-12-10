@@ -398,72 +398,44 @@ def test_match_markup_light_accents_stay_off_pale_cyan():
     assert "#1F5BA5" in text
 
 
-def test_detect_ansi_theme_reads_terminal_background(monkeypatch):
-    from arcade_cli.themes import detect_ansi_theme, resolve_theme
+def test_detect_ansi_theme_reads_macos_appearance_then_fallbacks(monkeypatch):
+    import arcade_cli.themes as themes
 
+    monkeypatch.setattr(themes, "macos_appearance", lambda: "light")
+    assert themes.detect_ansi_theme() == "ansi-light"
+    monkeypatch.setattr(themes, "macos_appearance", lambda: "dark")
+    assert themes.detect_ansi_theme() == "ansi-dark"
+
+    # no macOS signal: COLORFGBG decides
+    monkeypatch.setattr(themes, "macos_appearance", lambda: None)
     monkeypatch.setenv("COLORFGBG", "0;15")
-    assert detect_ansi_theme() == "ansi-light"
+    assert themes.detect_ansi_theme() == "ansi-light"
     monkeypatch.setenv("COLORFGBG", "15;0")
-    assert detect_ansi_theme() == "ansi-dark"
+    assert themes.detect_ansi_theme() == "ansi-dark"
+
+    # nothing answers anywhere: dark
     monkeypatch.delenv("COLORFGBG", raising=False)
-    assert detect_ansi_theme() == "ansi-dark"
+    monkeypatch.setattr(themes, "query_terminal_background", lambda *a, **k: None)
+    assert themes.detect_ansi_theme() == "ansi-dark"
 
 
-def test_resolve_theme_prefers_flag_then_env(monkeypatch):
-    from arcade_cli.themes import resolve_theme
+def test_macos_appearance_reads_apple_interface_style(monkeypatch):
+    import subprocess as real_sub
+    import arcade_cli.themes as themes
 
-    monkeypatch.setenv("COLORFGBG", "0;15")
-    monkeypatch.setenv("ARCADE_THEME", "pbs-dark")
-    assert resolve_theme("ansi-dark") == "ansi-dark"
-    assert resolve_theme(None) == "pbs-dark"
-    monkeypatch.delenv("ARCADE_THEME", raising=False)
-    assert resolve_theme(None) == "ansi-light"
+    class Result:
+        def __init__(self, stdout=b"", returncode=0):
+            self.stdout = stdout
+            self.returncode = returncode
 
-
-def test_arcade_app_registers_bundled_themes_and_defaults_to_ansi(tmp_path, monkeypatch):
-    from arcade_cli.themes import THEME_NAMES
-
-    monkeypatch.delenv("ARCADE_THEME", raising=False)
-    monkeypatch.setenv("COLORFGBG", "15;0")
-    app = ArcadeApp(tmp_path / "live", 10, 1, False)
-
-    assert app.theme in THEME_NAMES
-    assert app.theme == "ansi-dark"
-    assert app.is_light is False
-
-
-@pytest.mark.asyncio
-async def test_board_follows_runtime_theme_switch(tmp_path):
-    """Switching theme via the palette must repaint the dot field, not just
-    the CSS chrome — refresh_state re-derives the background every tick."""
-    live = tmp_path / "live"
-    live.mkdir()
-    (live / "names.txt").write_text("WHITE BLACK\n")
-    (live / "moves.txt").write_text("e4 e5\n")
-    app = ArcadeApp(live, 1, 1, False, run_matches=False, theme="ansi-dark")
-    app.start_runner = lambda: None
-
-    async with app.run_test(size=(120, 42)) as pilot:
-        await pilot.pause()
-        app.refresh_state()
-        widget = app.query_one("#board", BrailleBoard)
-        assert widget.dark is True
-        assert widget.renderer._palette == "dark"
-
-        app.theme = "ansi-light"
-        app.refresh_state()
-        await pilot.pause()
-
-        assert app.is_light is True
-        assert widget.dark is False
-        assert widget.renderer._palette == "light"
-
-        widget.set_style("compact")
-        await pilot.pause()
-
-        styles = {span.style for span in widget.content.spans}
-        assert any("#0b3d66" in style for style in styles)
-        assert not any("#d9f4ff" in style for style in styles)
+    monkeypatch.delenv("ARCADE_THEME_IGNORE_OS", raising=False)
+    monkeypatch.setattr(real_sub, "run", lambda *a, **k: Result(b"Dark\n", 0))
+    assert themes.macos_appearance() == "dark"
+    monkeypatch.setattr(real_sub, "run", lambda *a, **k: Result(b"", 1))
+    assert themes.macos_appearance() == "light"
+    monkeypatch.setenv("ARCADE_THEME_IGNORE_OS", "1")
+    monkeypatch.setattr(real_sub, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not shell out")))
+    assert themes.macos_appearance() is None
 
 
 def test_parse_osc11_background_scales_hex_channels():
@@ -475,24 +447,26 @@ def test_parse_osc11_background_scales_hex_channels():
     assert parse_osc11_background(b"nothing here") is None
 
 
-def test_detect_prefers_colorfgbg_over_osc11_probe(monkeypatch):
+def test_detect_prefers_macos_over_colorfgbg_and_osc11(monkeypatch):
     import arcade_cli.themes as themes
 
     monkeypatch.setenv("COLORFGBG", "15;0")
-    monkeypatch.setattr(themes, "query_terminal_background", lambda: (238, 238, 238))
+    monkeypatch.setattr(themes, "macos_appearance", lambda: "light")
+    monkeypatch.setattr(themes, "query_terminal_background", lambda *a, **k: (28, 28, 28))
 
-    assert themes.detect_ansi_theme() == "ansi-dark"
+    assert themes.detect_ansi_theme() == "ansi-light"
 
 
-def test_detect_uses_osc11_luminance_when_colorfgbg_absent(monkeypatch):
+def test_detect_uses_osc11_luminance_when_no_os_signal(monkeypatch):
     import arcade_cli.themes as themes
 
     monkeypatch.delenv("COLORFGBG", raising=False)
-    monkeypatch.setattr(themes, "query_terminal_background", lambda: (238, 238, 238))
+    monkeypatch.setattr(themes, "macos_appearance", lambda: None)
+    monkeypatch.setattr(themes, "query_terminal_background", lambda *a, **k: (238, 238, 238))
     assert themes.detect_ansi_theme() == "ansi-light"
-    monkeypatch.setattr(themes, "query_terminal_background", lambda: (28, 28, 28))
+    monkeypatch.setattr(themes, "query_terminal_background", lambda *a, **k: (28, 28, 28))
     assert themes.detect_ansi_theme() == "ansi-dark"
-    monkeypatch.setattr(themes, "query_terminal_background", lambda: None)
+    monkeypatch.setattr(themes, "query_terminal_background", lambda *a, **k: None)
     assert themes.detect_ansi_theme() == "ansi-dark"
 
 

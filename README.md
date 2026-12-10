@@ -243,16 +243,20 @@ The app ships the four Textual themes from
 tones, including a light dot-field board palette — the board paints its own
 background, so it follows the theme instead of staying black.
 
-Startup defaults to the `ansi-*` pair and detects the terminal background
-automatically: `COLORFGBG` first, then a direct OSC 11 query to the terminal,
-then dark. Override once with `--theme` or persistently with `ARCADE_THEME`:
+On macOS the app follows the system appearance (Light/Dark in System
+Settings), which is what kitty and herdr switch from, so panes match without
+any flag. Detection order is
+macOS appearance → `COLORFGBG` → a direct OSC 11 query, then dark. Without
+`--theme`/`ARCADE_THEME` the choice is re-polled every few seconds, so
+switching the OS appearance flips the TUI too. `Ctrl-P` still switches themes
+at runtime (which pins the choice for the rest of the session), and the
+dot-field board repaints with any change.
 
 ```bash
-uvx ai-agent-arcade --games 20 --theme ansi-light
+uvx ai-agent-arcade --games 20 --theme ansi-light   # pin light, ignore system
 ARCADE_THEME=pbs-dark uvx ai-agent-arcade --games 20
+ARCADE_THEME_IGNORE_OS=1 uvx ai-agent-arcade --games 20  # skip the macOS check
 ```
-
-`Ctrl-P` still switches themes at runtime, and the board repaints with it.
 
 ### Series standings
 
