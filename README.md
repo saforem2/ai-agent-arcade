@@ -88,20 +88,21 @@ installed wheel, so they work via `uvx --from` with no checkout):
 | `inkling-2` | `inkling-2-small` | `ergo` | ALCF Minerva (`harness = "alcf"`) |
 
 ```bash
-uvx ai-agent-arcade --config muse-inkling2 --games 20
+uvx ai-agent-arcade --config inkling-2 --games 20
 uvx ai-agent-arcade --list-configs   # show available presets
 ```
 
-The `inkling-2` preset seats `inkling-2-small` as `INKLING-2` against `ergo`,
-both on ALCF Minerva using the `alcf` harness and your cached
-`alcf-tokens` credential — ALCF has no `inkling-2` model id, so the seat name is
-cosmetic. If you specifically want the rosetta gateway route instead, set
-`base_url = "http://127.0.0.1:8765/v1"`, `harness = "openai"`, model
-`alcf-minerva/inkling-2` (an alias that resolves to the same upstream
-`inkling-2-small`), and `api_key_env = "LLM_ROSETTA_API_KEY"`.
+All bundled presets use the `alcf` harness and your cached `alcf-tokens`
+credential — no extra environment variables are required. Minerva has no
+`inkling-2` model id, so the `inkling-2` preset seats `inkling-2-small` under
+the display name `INKLING-2`; the name is cosmetic, not a different model.
+If you specifically want the local rosetta gateway instead, point a custom
+config at `http://127.0.0.1:8765/v1` with `harness = "openai"`, model
+`alcf-minerva/inkling-2` (an alias for the same upstream `inkling-2-small`),
+and `api_key_env = "LLM_ROSETTA_API_KEY"`.
 
 `--config` accepts a preset name (with or without `.toml`), a repo-relative
-path like `configs/muse-inkling2.toml`, or any absolute/relative file path.
+path like `configs/inkling-2.toml`, or any absolute/relative file path.
 The headless runner has the same flags: `uvx ai-agent-arcade-series --config
 muse --games 20` and `--list-configs`.
 
@@ -311,7 +312,7 @@ uvx ai-agent-arcade-series \
   --live-dir "$ARCADE_LIVE"
 ```
 
-Add a matchup the same way as the TUI: `uvx ai-agent-arcade-series --config muse-inkling2 --games 20`
+Add a matchup the same way as the TUI: `uvx ai-agent-arcade-series --config inkling-2 --games 20`
 (or any path/TOML name). Checkout alternative: `uv run python -m arcade_cli.series --games 20 --live-dir "$ARCADE_LIVE"`.
 
 
