@@ -1,19 +1,21 @@
 version = 1
 
+# Direct ALCF Minerva, no local rosetta hop and no LLM_ROSETTA_API_KEY needed.
+# Minerva serves `inkling-2-small` and `ergo`; there is no `inkling-2` id.
+# The `inkling-2` preset name is kept for continuity with earlier runs.
+
 [players.one]
 name = "INKLING-2"
-harness = "openai"
-base_url = "http://127.0.0.1:8765/v1"
-model = "alcf-minerva/inkling-2"
-api_key_env = "LLM_ROSETTA_API_KEY"
+harness = "alcf"
+base_url = "https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1"
+model = "inkling-2-small"
 effort = "medium"
 timeout_seconds = 900
 
 [players.two]
 name = "ERGO"
-harness = "openai"
-base_url = "http://127.0.0.1:8765/v1"
-model = "alcf-minerva/ergo"
-api_key_env = "LLM_ROSETTA_API_KEY"
+harness = "alcf"
+base_url = "https://inference-api.alcf.anl.gov/resource_server/minerva/api/v1"
+model = "ergo"
 effort = "medium"
 timeout_seconds = 900
