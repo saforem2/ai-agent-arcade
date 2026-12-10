@@ -266,6 +266,24 @@ ARCADE_THEME=pbs-dark uvx ai-agent-arcade --games 20
 ARCADE_THEME_IGNORE_OS=1 uvx ai-agent-arcade --games 20  # skip the macOS check
 ```
 
+### Running scoreboard (all archived games)
+
+<!-- scoreboard:start -->
+_Generated from `games/chess/` on 2026-12-10 by `scripts/scoreboard.py`; source of truth is `docs/scoreboard.json`. Re-run the script to refresh._
+
+| Preset | Seats | Win–loss–draw | Games | Abandoned (failed / manual) |
+|---|---|---|---:|---|
+| `muse-inkling2` | INKLING-2-SMALL vs MUSE-SPARK-BF16 | INKLING-2-SMALL 20 · MUSE-SPARK-BF16 3 · 3 draws | 26 | 212 / 13 (225) |
+| `muse-mistral` | MISTRAL-LARGE-4-NVFP4 vs MUSE-SPARK-BF16 | MUSE-SPARK-BF16 10 · MISTRAL-LARGE-4-NVFP4 2 · 4 draws | 16 | 81 / 1 (82) |
+| `inkling-2` | ERGO vs INKLING-2 | ERGO 2 · INKLING-2 1 · 0 draws | 3 | 3 / 0 (3) |
+| GPT-OSS-120B / INKLING-BF16 *(no matching config)* | GPT-OSS-120B vs INKLING-BF16 | GPT-OSS-120B 1 · 0 draws | 1 | 0 / 0 (0) |
+| **All** | — | — | **46** | **296 / 14 (310)** |
+
+Only `status=complete` matches are scored. `Abandoned` splits runner-abandoned games (`failed`: model never produced a legal move / ran out of retries) from manual resets (`manual`: you pressed `R` or passed `--reset`). Rows are keyed by `configs/*.toml` preset matched on seat names; a pairing with no matching preset is listed on its own row.
+
+Counts come from this machine's `games/chess/` archive; only `match-009` and `match-171` are committed to the repo, so a fresh clone reproduces only those rows.
+<!-- scoreboard:end -->
+
 ### Series standings
 
 When the series ends, the match panel grows a `STANDINGS` block:

@@ -1,0 +1,65 @@
+{
+  "generated": "2026-12-10",
+  "source": "games/chess/match-*/match.json",
+  "presets": {
+    "GPT-OSS-120B / INKLING-BF16": {
+      "matched_config": null,
+      "seats": [
+        "GPT-OSS-120B",
+        "INKLING-BF16"
+      ],
+      "wins": {
+        "GPT-OSS-120B": 1
+      },
+      "draws": 0,
+      "games": 1,
+      "abandoned_failed": 0,
+      "abandoned_manual": 0
+    },
+    "inkling-2": {
+      "matched_config": "inkling-2",
+      "seats": [
+        "ERGO",
+        "INKLING-2"
+      ],
+      "wins": {
+        "ERGO": 2,
+        "INKLING-2": 1
+      },
+      "draws": 0,
+      "games": 3,
+      "abandoned_failed": 3,
+      "abandoned_manual": 0
+    },
+    "muse-inkling2": {
+      "matched_config": "muse-inkling2",
+      "seats": [
+        "INKLING-2-SMALL",
+        "MUSE-SPARK-BF16"
+      ],
+      "wins": {
+        "INKLING-2-SMALL": 20,
+        "MUSE-SPARK-BF16": 3
+      },
+      "draws": 3,
+      "games": 26,
+      "abandoned_failed": 212,
+      "abandoned_manual": 13
+    },
+    "muse-mistral": {
+      "matched_config": "muse-mistral",
+      "seats": [
+        "MISTRAL-LARGE-4-NVFP4",
+        "MUSE-SPARK-BF16"
+      ],
+      "wins": {
+        "MISTRAL-LARGE-4-NVFP4": 2,
+        "MUSE-SPARK-BF16": 10
+      },
+      "draws": 4,
+      "games": 16,
+      "abandoned_failed": 81,
+      "abandoned_manual": 1
+    }
+  }
+}
