@@ -215,7 +215,7 @@ def test_ask_retries_timeout_and_records_reasoning_usage(tmp_path, monkeypatch):
     )
 
     assert decision["move"] == "Nf3"
-    assert calls == [180, 180]
+    assert calls == [series.DEFAULT_REQUEST_TIMEOUT, series.DEFAULT_REQUEST_TIMEOUT]
     row = json.loads(decision_log.read_text())
     assert row["reasoning_tokens"] == 23
     assert row["rationale"] == "Develops and controls e5."
@@ -303,6 +303,7 @@ def test_parse_decision_still_rejects_unusable_responses(raw):
 def test_ask_reports_the_last_raw_response_when_every_attempt_fails(tmp_path, monkeypatch):
     """The old error named only the player, so the actual model output was lost."""
     monkeypatch.setattr(series, "request_decision", lambda *a, **k: ("no json here", {}))
+    monkeypatch.setattr(series.time, "sleep", lambda s: None)
     board = chess.Board()
     log = tmp_path / "log.txt"
 
@@ -462,6 +463,7 @@ def test_ask_records_thinking_seconds_and_cleans_up_thinking_file(tmp_path, monk
 def test_ask_removes_thinking_file_when_every_attempt_fails(tmp_path, monkeypatch):
     """Otherwise a dead runner leaves the TUI clock climbing forever."""
     monkeypatch.setattr(series, "request_decision", lambda *a, **k: ("no json", {}))
+    monkeypatch.setattr(series.time, "sleep", lambda s: None)
 
     with __import__("pytest").raises(RuntimeError):
         series.ask(
@@ -501,10 +503,37 @@ def test_ask_retries_http_502_with_backoff_and_succeeds(tmp_path, monkeypatch):
 
     decision = series.ask(series.PLAYERS["gpt-oss"], board, [], tmp_path / "log.txt", tmp_path / "decisions.jsonl")
     assert decision["move"] == "Nf3"
-    assert calls == [180, 180]
+    assert calls == [series.DEFAULT_REQUEST_TIMEOUT, series.DEFAULT_REQUEST_TIMEOUT]
     log = (tmp_path / "log.txt").read_text().lower()
     assert "502" in log or "bad gateway" in log
     assert "backoff" in log
+
+def test_ask_retries_with_jittered_temperature(tmp_path, monkeypatch):
+    """Attempt 1 runs at temperature 0; retries sample a fresh temperature so a
+    reasoning path that loops past the upstream limit doesn't deterministically
+    re-run the same trajectory."""
+    board = chess.Board()
+    temps = []
+
+    def fake_request(player, prompt, timeout, **kwargs):
+        temps.append(kwargs.get("temperature"))
+        if len(temps) < 3:
+            raise OSError("upstream reset")
+        return (
+            json.dumps({"move": "Nf3", "candidate_moves": ["Nf3"],
+                        "rationale": "Develops.", "expected_reply": "Nf6"}),
+            {},
+        )
+
+    monkeypatch.setattr(series, "request_decision", fake_request)
+    monkeypatch.setattr(series.time, "sleep", lambda s: None)
+
+    series.ask(series.PLAYERS["gpt-oss"], board, [],
+               tmp_path / "log.txt", tmp_path / "decisions.jsonl")
+
+    assert temps[0] == 0.0
+    assert len(temps) == 3
+    assert temps[1] > 0.0 and temps[2] > temps[1]
 
 
 def test_ask_retries_oserror_and_http_error_as_transient(tmp_path, monkeypatch):
@@ -610,8 +639,8 @@ def test_run_series_continues_after_one_game_failure(tmp_path, monkeypatch):
     (live / "series.txt").write_text("1\n")
     (live / "results.txt").write_text("")
     (live / "series-runner.log").write_text("")
-    monkeypatch.setattr(series, "reset_live", lambda live: None)
-    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="": ["match-001"])
+    monkeypatch.setattr(series, "reset_live", lambda live, reason="manual reset", players=None: None)
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="", root=None: ["match-001"])
     monkeypatch.setattr(series, "write_summary", lambda *a, **k: None)
     # Make play_one succeed on second game, fail on first
     calls = []
@@ -701,7 +730,7 @@ def test_ask_retries_with_a_larger_budget_after_truncated_reasoning(tmp_path, mo
     board = chess.Board()
     budgets = []
 
-    def fake_request(player, prompt, timeout, max_tokens=None):
+    def fake_request(player, prompt, timeout, max_tokens=None, temperature=0.0):
         budgets.append(max_tokens)
         if len(budgets) == 1:
             return "", {"completion_tokens": max_tokens,
@@ -728,3 +757,181 @@ def test_ask_retries_with_a_larger_budget_after_truncated_reasoning(tmp_path, mo
     assert budgets == [series.DEFAULT_MAX_TOKENS, series.DEFAULT_MAX_TOKENS * 2]
     log = (tmp_path / "log.txt").read_text()
     assert "truncated" in log.lower()
+
+
+def _mark_match_abandoned(root, number, result, white="A", black="B", game="chess"):
+    match_dir = root / "games" / game / f"match-{number:03d}"
+    match_dir.mkdir(parents=True)
+    (match_dir / "match.json").write_text(json.dumps({
+        "match": number,
+        "status": "abandoned",
+        "result": result,
+        "seats": {"white": {"name": white}, "black": {"name": black}},
+    }))
+
+
+def test_write_summary_counts_abandoned_from_disk_split_by_cause(tmp_path, monkeypatch):
+    """Tally is rebuilt from match.json: runner failures and manual resets counted separately."""
+    root = tmp_path / "root"
+    live = tmp_path / "live"
+    live.mkdir()
+    _mark_match_abandoned(root, 1, "abandoned by game failed: A did not return legal SAN")
+    _mark_match_abandoned(root, 2, "abandoned by manual reset")
+    _mark_match_abandoned(root, 3, "abandoned by manual reset")
+    _mark_match_abandoned(root, 4, "abandoned by game failed: timeout", white="X", black="Y")  # other pairing
+    monkeypatch.setattr(series, "ROOT", root)
+
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
+
+    data = json.loads((live / "series-summary.json").read_text())
+    assert data["abandoned_failed"] == 1
+    assert data["abandoned_manual"] == 2
+    assert data["abandoned"] == 3
+
+    # Re-writing is idempotent: no double counting across runner calls.
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
+    data = json.loads((live / "series-summary.json").read_text())
+    assert data["abandoned"] == 3
+
+
+def test_write_summary_falls_back_to_persisted_tally_when_disk_unavailable(tmp_path, monkeypatch):
+    live = tmp_path / "live"
+    live.mkdir()
+    monkeypatch.setattr(series, "ROOT", tmp_path / "missing-root")
+    (live / "series-summary.json").write_text(json.dumps({
+        "games_requested": 50, "games_complete": 0, "wins": {"A": 0, "B": 0},
+        "draws": 0, "abandoned": 5, "abandoned_failed": 2, "abandoned_manual": 3,
+        "matches": [], "standings": "No games complete yet.",
+        "pairing": ["A", "B"],
+    }))
+
+    series.write_summary(live / "series-summary.json", [], 50, [{"name": "A"}, {"name": "B"}])
+
+    data = json.loads((live / "series-summary.json").read_text())
+    assert (data["abandoned_failed"], data["abandoned_manual"], data["abandoned"]) == (2, 3, 5)
+
+
+def test_reset_live_archives_but_leaves_tally_to_summary(tmp_path, monkeypatch):
+    """A reset archives the transcript and flips live matches; the on-disk match
+    records are what the abandoned tally is built from."""
+    root = tmp_path / "root"
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "moves.txt").write_text("e4 e5\n")
+    monkeypatch.setattr(series, "ROOT", root)
+    monkeypatch.setattr(series, "abandon_live_matches",
+                        lambda reason="reset", root=None: ["match-001"])
+
+    saved = series.reset_live(live)
+
+    assert saved is not None
+    assert not (live / "series-summary.json").exists()
+    assert "e4" in (saved / "moves.txt").read_text()
+
+
+def test_reset_live_without_summary_file_is_not_fatal(tmp_path, monkeypatch):
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "moves.txt").write_text("e4\n")
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="reset", root=None: [])
+    assert series.reset_live(live) is not None
+    # Tally is rebuilt from match.json at summary-write time, not during reset.
+    assert not (live / "series-summary.json").exists()
+
+
+def test_start_match_seats_no_host(monkeypatch, tmp_path):
+    """Unattended series runs must not claim a host agent: nothing can answer the poke."""
+    captured = []
+    class R: stdout = "match-001"
+    monkeypatch.setattr(series, "run", lambda args, env=None: captured.append(args) or R())
+    monkeypatch.setattr(series, "ROOT", tmp_path)
+    series.start_match(tmp_path, {"name": "White"}, {"name": "Black"})
+    assert "--host" not in captured[0]
+
+
+def test_start_match_omits_host_and_runner_uses_config_timeout(tmp_path, monkeypatch):
+    captured = []
+    class R: stdout = "ok"
+    monkeypatch.setattr(series, "run", lambda args, env=None, **kw: captured.append(args) or R())
+    series.start_match(tmp_path, {"name": "White"}, {"name": "Black"})
+    assert "--host" not in captured[0]
+
+
+def test_runner_stops_after_consecutive_failures(tmp_path, monkeypatch):
+    """A run of abandoned games trips the circuit breaker instead of grinding on."""
+    live = tmp_path / "live"
+    (live / "logs").mkdir(parents=True)
+    root = tmp_path / "root"
+    (root / "games/chess").mkdir(parents=True)
+    monkeypatch.setattr(series, "ROOT", root)
+    monkeypatch.setattr(series, "resolve_root", lambda live=None: root)
+    (live / "moves.txt").write_text("")
+    (live / "fen.txt").write_text(chess.Board().fen())
+    (live / "names.txt").write_text("A B\n")
+    (live / "series.txt").write_text("1\n")
+    (live / "results.txt").write_text("")
+    (live / "series-runner.log").write_text("")
+    monkeypatch.setattr(series, "reset_live", lambda live, reason="manual reset", players=None: None)
+    monkeypatch.setattr(series, "abandon_live_matches", lambda reason="", root=None: ["match-001"])
+    monkeypatch.setattr(series, "write_summary", lambda *a, **k: None)
+    monkeypatch.setattr(series, "existing_series_rows", lambda n: [])
+    monkeypatch.setattr(series, "next_match_number", lambda: 1)
+
+    def fake_play_one(live, game_index, games_requested, white, black, series_log, resume_live=False):
+        raise series.GameFailed(game_index, RuntimeError("timed out"))
+    monkeypatch.setattr(series, "play_one", fake_play_one)
+
+    import sys
+    orig = sys.argv[:]
+    try:
+        sys.argv = ["series", "--games", "6", "--live-dir", str(live), "--max-consecutive-failures", "2"]
+        with pytest.raises(SystemExit) as excinfo:
+            series.run_series()
+    finally:
+        sys.argv = orig
+    assert excinfo.value.code == 2
+    log = (live / "series-runner.log").read_text()
+    assert "STOPPING after 2 consecutive abandoned games" in log
+    assert "SERIES STOPPED EARLY" in log
+    assert log.count("ABANDONED after retries") == 2
+
+
+def test_load_config_reads_timeout_seconds(tmp_path):
+    config = tmp_path / "match.toml"
+    config.write_text('''
+version = 1
+[players.one]
+name = "One"
+harness = "openai"
+base_url = "http://localhost:8000/v1"
+model = "one"
+timeout_seconds = 900
+[players.two]
+name = "Two"
+harness = "openai"
+base_url = "http://localhost:9000/v1"
+model = "two"
+''')
+    players = series.load_players(config)
+    assert players[0]["request_timeout"] == 900.0
+    assert players[1]["request_timeout"] is None
+
+
+def test_load_config_rejects_non_positive_timeout(tmp_path):
+    config = tmp_path / "match.toml"
+    config.write_text('''
+version = 1
+[players.one]
+name = "One"
+harness = "openai"
+base_url = "http://localhost:8000/v1"
+model = "one"
+timeout_seconds = 0
+[players.two]
+name = "Two"
+harness = "openai"
+base_url = "http://localhost:9000/v1"
+model = "two"
+''')
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        series.load_players(config)

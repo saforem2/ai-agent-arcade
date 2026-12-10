@@ -156,7 +156,10 @@ def score_line(live: Path, white: str, black: str, summary: dict | None = None) 
         base = f"{wins.get(white, 0)}–{wins.get(black, 0)} · {summary.get('draws', 0)} draws · {summary['games_complete']} complete"
         abandoned = summary.get("abandoned", 0) or summary.get("failures", 0)
         if abandoned:
+            failed = summary.get("abandoned_failed")
             base += f" · {abandoned} abandoned"
+            if failed:
+                base += f" ({failed} failed)"
         return base
     rows = arcade.parse_results(read_text(live / "results.txt"))
     wins_white, wins_black, draws, games = arcade.head_to_head(rows, white, black)
@@ -535,6 +538,10 @@ class ArcadeApp(App):
         except Exception as exc:
             self.notify(str(exc), severity="error")
             return
+        self._theme_locked = True  # explicit choice: stop following the system appearance
+        self._theme_appearance = "light" if name.endswith("light") else "dark"
+        self.is_light = name.endswith("light")
+        self.refresh_state()
         self.notify(f"Theme {name}")
 
     def __init__(
@@ -550,11 +557,13 @@ class ArcadeApp(App):
         effort: str | None = None,
     ):
         super().__init__()
+        self._theme_locked = bool(theme) or bool(os.environ.get("ARCADE_THEME"))
         if themes.HAS_THEME_SUPPORT:
             for bundled in themes.ALL_THEMES:
                 self.register_theme(bundled)
             self.theme = themes.resolve_theme(theme)
         self.is_light = str(getattr(self, "theme", "") or "").endswith("light")
+        self._theme_appearance = "light" if self.is_light else "dark"
         self.effort = effort
         self.live = live.resolve()
         self.games = games
@@ -591,6 +600,8 @@ class ArcadeApp(App):
         if self.run_matches:
             self.start_runner()
         self.set_interval(0.5, self.refresh_state)
+        if not self._theme_locked:
+            self.set_interval(5.0, self._follow_system_theme)
 
     def start_runner(self) -> None:
         command = [
@@ -774,6 +785,39 @@ class ArcadeApp(App):
     def on_unmount(self) -> None:
         self.stop_runner()
 
+    def _follow_system_theme(self) -> None:
+        """Flip the palette when the OS light/dark appearance flips.
+
+        Only active until a theme is pinned via --theme/ARCADE_THEME or the
+        command palette. Never probes the tty: only the macOS appearance and
+        COLORFGBG are consulted at runtime.
+        """
+        if self._theme_locked:
+            # User picked a theme in the palette; stop following the system.
+            return
+        detect = getattr(themes, "detect_appearance", None)
+        if detect is None:
+            return
+        try:
+            current = detect()  # macOS defaults + COLORFGBG only: no tty probe while the TUI owns it
+        except Exception:
+            return
+        if current is None:
+            # No runtime signal (e.g. no macOS defaults and no COLORFGBG): keep
+            # whatever the startup probe picked instead of flipping to dark.
+            return
+        if current == getattr(self, "_theme_appearance", None):
+            return
+        self._theme_appearance = current
+        want = "ansi-light" if current == "light" else "ansi-dark"
+        try:
+            self.theme = want
+        except Exception:
+            return
+        self.is_light = current == "light"
+        self.refresh_state()
+        self.notify(f"Following system appearance: {current}")
+
     def refresh_state(self) -> None:
         names = read_text(self.live / "names.txt").split()
         if len(names) != 2 or not (self.live / "moves.txt").exists():
@@ -806,7 +850,7 @@ class ArcadeApp(App):
                 self.runner_error = self.process.stderr.read().strip()
                 if self.runner_error:
                     self.notify(self.runner_error.splitlines()[-1], severity="error", timeout=10)
-        abandoned_count = int(summary.get("abandoned", 0) or summary.get("failures", 0) or 0)
+        abandoned_count = int(summary.get("abandoned_failed", summary.get("abandoned", 0) or summary.get("failures", 0)) or 0)
         thinking_boot = read_thinking(self.live)
         runner_rc = self.process.returncode if (self.process and self.process.poll() is not None) else None
         result_text = read_text(self.live / "result.txt").strip()

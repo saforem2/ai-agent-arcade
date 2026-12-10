@@ -65,7 +65,15 @@ Reset never deletes evidence. The partial transcript (moves, decisions, names,
 FEN, runner log) is copied to `<live-dir>/abandoned/<timestamp>/` with a
 `reason.txt` first, and completed archives under `games/` are untouched. The
 orphaned match record is flipped from `live` to `abandoned` so the next game
-is not blocked by `match-NNN is still live`. The headless runner takes the
+is not blocked by `match-NNN is still live`.
+
+The series summary counts abandoned games from the match records on disk, split
+by cause: `abandoned_failed` (a game the runner gave up on after repeated bad
+or failed moves) and `abandoned_manual` (you pressed `R` / used `--reset`).
+`abandoned` is the sum. `games/` is the source of truth — the number survives
+resets, crashes, and re-runs, and a leftover `moves.txt` from a *completed*
+game never counts.
+
 The headless runner takes the same flag:
 
 ```bash
@@ -80,19 +88,29 @@ uvx ai-agent-arcade-series --reset --games 20 --live-dir "$ARCADE_LIVE"
 This repo ships a few curated pairings under `configs/` (and inside the
 installed wheel, so they work via `uvx --from` with no checkout):
 
-| preset | one | two |
-|---|---|---|
-| `muse` | `inkling-bf16` | `muse-spark-bf16` |
-| `muse-mistral` | `mistral-large-4-nvfp4` | `muse-spark-bf16` |
-| `muse-inkling2` | `inkling-2-small` | `muse-spark-bf16` |
+| preset | one | two | endpoint |
+|---|---|---|---|
+| `muse` | `inkling-bf16` | `muse-spark-bf16` | ALCF Minerva (`harness = "alcf"`) |
+| `muse-mistral` | `mistral-large-4-nvfp4` | `muse-spark-bf16` | ALCF Minerva (`harness = "alcf"`) |
+| `muse-inkling2` | `inkling-2-small` | `muse-spark-bf16` | ALCF Minerva (`harness = "alcf"`) |
+| `inkling-2` | `inkling-2-small` | `ergo` | ALCF Minerva (`harness = "alcf"`) |
 
 ```bash
-uvx ai-agent-arcade --config muse-inkling2 --games 20
+uvx ai-agent-arcade --config inkling-2 --games 20
 uvx ai-agent-arcade --list-configs   # show available presets
 ```
 
+All bundled presets use the `alcf` harness and your cached `alcf-tokens`
+credential — no extra environment variables are required. Minerva has no
+`inkling-2` model id, so the `inkling-2` preset seats `inkling-2-small` under
+the display name `INKLING-2`; the name is cosmetic, not a different model.
+If you specifically want the local rosetta gateway instead, point a custom
+config at `http://127.0.0.1:8765/v1` with `harness = "openai"`, model
+`alcf-minerva/inkling-2` (an alias for the same upstream `inkling-2-small`),
+and `api_key_env = "LLM_ROSETTA_API_KEY"`.
+
 `--config` accepts a preset name (with or without `.toml`), a repo-relative
-path like `configs/muse-inkling2.toml`, or any absolute/relative file path.
+path like `configs/inkling-2.toml`, or any absolute/relative file path.
 The headless runner has the same flags: `uvx ai-agent-arcade-series --config
 muse --games 20` and `--list-configs`.
 
@@ -233,16 +251,38 @@ The app ships the four Textual themes from
 tones, including a light dot-field board palette — the board paints its own
 background, so it follows the theme instead of staying black.
 
-Startup defaults to the `ansi-*` pair and detects the terminal background
-automatically: `COLORFGBG` first, then a direct OSC 11 query to the terminal,
-then dark. Override once with `--theme` or persistently with `ARCADE_THEME`:
+On macOS the app follows the system appearance (Light/Dark in System
+Settings), which is what kitty and herdr switch from, so panes match without
+any flag. Detection order is
+macOS appearance → `COLORFGBG` → a direct OSC 11 query, then dark. Without
+`--theme`/`ARCADE_THEME` the choice is re-polled every few seconds, so
+switching the OS appearance flips the TUI too. `Ctrl-P` still switches themes
+at runtime (which pins the choice for the rest of the session), and the
+dot-field board repaints with any change.
 
 ```bash
-uvx ai-agent-arcade --games 20 --theme ansi-light
+uvx ai-agent-arcade --games 20 --theme ansi-light   # pin light, ignore system
 ARCADE_THEME=pbs-dark uvx ai-agent-arcade --games 20
+ARCADE_THEME_IGNORE_OS=1 uvx ai-agent-arcade --games 20  # skip the macOS check
 ```
 
-`Ctrl-P` still switches themes at runtime, and the board repaints with it.
+### Running scoreboard (all archived games)
+
+<!-- scoreboard:start -->
+_Generated from `games/chess/` on 2026-12-10 by `scripts/scoreboard.py`; source of truth is `docs/scoreboard.json`. Re-run the script to refresh._
+
+| Preset | Seats | Win–loss–draw | Games | Abandoned (failed / manual) |
+|---|---|---|---:|---|
+| `muse-inkling2` | INKLING-2-SMALL vs MUSE-SPARK-BF16 | INKLING-2-SMALL 20 · MUSE-SPARK-BF16 3 · 3 draws | 26 | 212 / 13 (225) |
+| `muse-mistral` | MISTRAL-LARGE-4-NVFP4 vs MUSE-SPARK-BF16 | MUSE-SPARK-BF16 10 · MISTRAL-LARGE-4-NVFP4 2 · 4 draws | 16 | 81 / 1 (82) |
+| `inkling-2` | ERGO vs INKLING-2 | ERGO 2 · INKLING-2 1 · 0 draws | 3 | 3 / 0 (3) |
+| GPT-OSS-120B / INKLING-BF16 *(no matching config)* | GPT-OSS-120B vs INKLING-BF16 | GPT-OSS-120B 1 · 0 draws | 1 | 0 / 0 (0) |
+| **All** | — | — | **46** | **296 / 14 (310)** |
+
+Only `status=complete` matches are scored. `Abandoned` splits runner-abandoned games (`failed`: model never produced a legal move / ran out of retries) from manual resets (`manual`: you pressed `R` or passed `--reset`). Rows are keyed by `configs/*.toml` preset matched on seat names; a pairing with no matching preset is listed on its own row.
+
+Counts come from this machine's `games/chess/` archive; only `match-009` and `match-171` are committed to the repo, so a fresh clone reproduces only those rows.
+<!-- scoreboard:end -->
 
 ### Series standings
 
@@ -275,10 +315,14 @@ a slow model just reads as a big number instead of a frozen screen.
 
 ## Models
 
-| Seat | ALCF cluster | Model |
+| Seat | ALCF cluster / endpoint | Model |
 |---|---|---|
-| GPT-OSS | Metis | `gpt-oss-120b` |
-| Inkling | Minerva | `inkling-bf16` |
+| GPT-OSS | Metis (`alcf`) | `gpt-oss-120b` |
+| Inkling | Minerva (`alcf`) | `inkling-bf16` |
+| Inkling 2 Small | Minerva (`alcf`) | `inkling-2-small` |
+| Muse Spark | Minerva (`alcf`) | `muse-spark-bf16` |
+| Mistral Large 4 | Minerva (`alcf`) | `mistral-large-4-nvfp4` |
+| Ergo | Minerva (`alcf`) | `ergo` |
 
 Colors alternate every game across the series.
 
@@ -298,7 +342,7 @@ uvx ai-agent-arcade-series \
   --live-dir "$ARCADE_LIVE"
 ```
 
-Add a matchup the same way as the TUI: `uvx ai-agent-arcade-series --config muse-inkling2 --games 20`
+Add a matchup the same way as the TUI: `uvx ai-agent-arcade-series --config inkling-2 --games 20`
 (or any path/TOML name). Checkout alternative: `uv run python -m arcade_cli.series --games 20 --live-dir "$ARCADE_LIVE"`.
 
 

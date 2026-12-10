@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -109,6 +110,14 @@ def load_players(config_path=None):
             api_key = os.environ.get(raw["api_key_env"])
             if not api_key:
                 raise ValueError(f"player {key}: environment variable {raw['api_key_env']} is not set")
+        timeout = raw.get("timeout_seconds", raw.get("timeout"))
+        if timeout is not None:
+            try:
+                timeout = float(timeout)
+            except (TypeError, ValueError):
+                raise ValueError(f"player {key}: timeout_seconds must be a number") from None
+            if timeout <= 0:
+                raise ValueError(f"player {key}: timeout_seconds must be positive")
         players.append({
             "name": raw["name"],
             "harness": harness,
@@ -116,6 +125,7 @@ def load_players(config_path=None):
             "model": raw["model"],
             "effort": raw.get("effort"),
             "api_key": api_key,
+            "request_timeout": timeout,
         })
     return players
 
@@ -264,12 +274,41 @@ def get_inference_token():
 # even on 2026-12-05 a 32768 budget was exhausted in a deep endgame.
 DEFAULT_MAX_TOKENS = 65536
 
+# ERGO routinely needs minutes per move in the endgame; a 180s socket timeout
+# abandoned 46 of 50 series games on 2026-12-06. Keep it generous but finite.
+DEFAULT_REQUEST_TIMEOUT = 900
 
-def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS):
+# Upstream (e.g. alcf-minerva) sheds load with bursty 502s. Short 2s/4s naps put
+# all retries inside the same congestion window, so use a growing backoff with
+# jitter and more attempts for transport errors. All failure modes share this
+# attempt budget; the count is surfaced in the error message.
+TRANSIENT_MAX_ATTEMPTS = 5
+TRANSIENT_BACKOFF_BASE = 15  # seconds; retry n (0-based) sleeps min(300, base * 2**n) + jitter
+
+# Sampling per attempt. Attempt 1 stays deterministic (temperature 0); retries
+# draw fresh temperatures so a stuck reasoning trajectory re-rolls instead of
+# re-walking the same 300s+ path into the upstream timeout.
+RETRY_TEMPERATURE_BASE = 0.4
+RETRY_TEMPERATURE_STEP = 0.3
+RETRY_TEMPERATURE_MAX = 1.0
+
+
+def _transient_backoff(retry_index):
+    """Delay before retry `retry_index` (0-based: first retry after attempt 1 uses 0)."""
+    return min(300, TRANSIENT_BACKOFF_BASE * (2 ** retry_index)) + random.uniform(0, 5)
+
+
+def _retry_temperature(retry_index):
+    """Sampling temperature for retry `retry_index` (0-based)."""
+    jitter = random.uniform(0.0, 0.2)
+    return min(RETRY_TEMPERATURE_MAX, RETRY_TEMPERATURE_BASE + RETRY_TEMPERATURE_STEP * retry_index + jitter)
+
+
+def request_decision(player, prompt, timeout, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.0):
     body = {
         "model": player["model"],
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
+        "temperature": temperature,
         "max_tokens": max_tokens,
     }
     if player.get("effort"):
@@ -332,24 +371,29 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
     last_raw = ""
     max_tokens = DEFAULT_MAX_TOKENS
     truncated = False  # set by the previous attempt; drives the next prompt
-    for attempt in range(1, 4):
+    max_attempts = TRANSIENT_MAX_ATTEMPTS
+    for attempt in range(1, max_attempts + 1):
         prompt = base_prompt
+        temperature = 0.0 if attempt == 1 else _retry_temperature(attempt - 2)
         if attempt > 1:
             if truncated:
                 prompt += ("\nYour previous response exhausted the token budget before you "
                            "emitted any JSON. Think more briefly, then output ONLY the JSON object.")
             else:
                 prompt += "\nYour previous response was invalid. Copy exactly one token from the legal SAN list."
-            # Back off so a transient 502 / rate-limit / cold-start doesn't
-            # burn all 3 attempts against the same window. Kept short so a
-            # healthy retry still lands in seconds, not minutes.
-            backoff = min(30, 2 ** (attempt - 1))
-            append(log, f"backoff: sleeping {backoff}s before attempt {attempt}")
+            # Longer backoff with jitter so retries don't land inside the same
+            # upstream congestion window (observed: bursts of 502s).
+            backoff = _transient_backoff(attempt - 2)
+            append(log, f"backoff: sleeping {backoff:.1f}s before attempt {attempt}")
             time.sleep(backoff)
-        append(log, f"Ply {len(moves) + 1}: thinking (attempt {attempt})")
+        append(log, f"Ply {len(moves) + 1}: thinking (attempt {attempt}, temperature {temperature:.2f})")
         try:
-            raw, usage = request_decision(player, prompt, timeout=180,
-                                          max_tokens=max_tokens)
+            raw, usage = request_decision(
+                player, prompt,
+                timeout=player.get("request_timeout") or DEFAULT_REQUEST_TIMEOUT,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
         except (subprocess.TimeoutExpired, TimeoutError, urllib.error.URLError,
                 urllib.error.HTTPError, OSError) as exc:
             # HTTPError is a URLError subclass but listed explicitly so a
@@ -391,7 +435,7 @@ This is a concise self-reported rationale, not hidden chain-of-thought."""
         append(log, f"unparseable response on attempt {attempt}: {' '.join((raw or '(empty response)').split())[:300]}")
     detail = " ".join((last_raw or "(empty response)").split())[:300]
     raise RuntimeError(
-        f"{player['name']} did not return legal SAN after 3 attempts; last response: {detail}"
+        f"{player['name']} did not return legal SAN after {max_attempts} attempts; last response: {detail}"
     )
 
 
@@ -449,8 +493,8 @@ def start_match(live, white, black):
             white["name"].lower(),
             "--black",
             black["name"].lower(),
-            "--host",
-            "series-host",
+            # No --host: the series runner applies moves itself, so there is no
+            # one to poke. game.sh stays silent about a missing host seat.
         ],
         env=env,
     )
@@ -588,7 +632,128 @@ def current_live_match(white, black, live=None):
     return max(matches, key=lambda item: item["match"]) if matches else None
 
 
-def write_summary(path, rows, games_requested, players=None, failures=0):
+def _pairing_of(players):
+    return sorted(player["name"] for player in players)
+
+
+def _pairing_of_matches(matches):
+    names = set()
+    for row in matches or []:
+        parts = (row.get("result") or "").split()
+        if len(parts) == 3:
+            names.add(parts[0])
+            names.add(parts[2])
+    return sorted(names)
+
+
+def _to_abandoned(value):
+    """Parse a persisted abandoned tally; None when unusable."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    try:
+        return max(0, int(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _reason_bucket(reason):
+    """Classify a reset reason as 'failed' (runner abandoned the game) or 'manual'."""
+    return "failed" if "game failed" in str(reason or "").lower() else "manual"
+
+
+def _pairing_names(pairing):
+    return tuple(sorted(str(name).strip().upper() for name in pairing))
+
+
+def abandoned_on_disk(root=None, pairing=None):
+    """Count abandoned matches for ``pairing`` from match.json on disk.
+
+    ``pairing`` is a list/tuple of player names (case-insensitive); ``None``
+    counts every pairing. Disk is the source of truth: the runner flips a
+    match to ``abandoned`` via ``abandon_live_matches`` before anything else,
+    so a tally rebuilt from disk can't drift, double-count a reset, or lose a
+    crash. Returns ``(failed, manual)`` or ``None`` when no games dir exists.
+    """
+    root = Path(root) if root is not None else ROOT
+    base = root / "games/chess"
+    if not base.is_dir():
+        return None
+    wanted = _pairing_names(pairing) if pairing else None
+    failed = manual = 0
+    for path in base.glob("match-*/match.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("status") != "abandoned":
+            continue
+        if wanted is not None:
+            seats = data.get("seats") or {}
+            names = tuple(sorted(
+                str((seats.get(side) or {}).get("name") or "").upper()
+                for side in ("white", "black")
+            ))
+            if names != wanted:
+                continue
+        if _reason_bucket(data.get("result")) == "failed":
+            failed += 1
+        else:
+            manual += 1
+    return failed, manual
+
+
+class _SummaryLock:
+    """Advisory lock shared by every writer of series-summary.json."""
+
+    def __init__(self, path):
+        self._lock_path = Path(str(path) + ".lock")
+
+    def __enter__(self):
+        import fcntl
+
+        self._handle = open(self._lock_path, "a+")
+        fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        import fcntl
+
+        try:
+            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._handle.close()
+        return False
+
+
+def _summary_pairing(data):
+    stored = data.get("pairing")
+    if isinstance(stored, list) and stored:
+        return sorted(str(name) for name in stored)
+    return _pairing_of_matches(data.get("matches"))
+
+
+def _read_summary(path):
+    """Return (data, error). Exactly one of the two is None."""
+    try:
+        raw = Path(path).read_text()
+    except FileNotFoundError:
+        return None, FileNotFoundError(str(path))
+    except OSError as exc:
+        return None, exc
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError as exc:
+        return None, exc
+    if not isinstance(data, dict):
+        return None, ValueError("summary is not an object")
+    return data, None
+
+
+def write_summary(path, rows, games_requested, players=None):
     players = players or [PLAYERS["gpt-oss"], PLAYERS["inkling"]]
     wins = {player["name"]: 0 for player in players}
     draws = 0
@@ -600,16 +765,55 @@ def write_summary(path, rows, games_requested, players=None, failures=0):
             wins[second] += 1
         else:
             draws += 1
-    payload = {
-        "games_requested": games_requested,
-        "games_complete": len(rows),
-        "wins": wins,
-        "draws": draws,
-        "abandoned": failures,
-        "matches": [{"match": number, "result": result} for number, result in rows],
-    }
-    payload["standings"] = standings_line(payload, players)
-    path.write_text(json.dumps(payload, indent=2) + "\n")
+    pairing = _pairing_of(players)
+    with _SummaryLock(path):
+        persisted, error = _read_summary(path)
+        prior_abandoned = 0
+        same_pairing = persisted is not None and (
+            not _summary_pairing(persisted) or _summary_pairing(persisted) == pairing
+        )
+        if persisted is not None and same_pairing:
+            prior_abandoned = _to_abandoned(persisted.get("abandoned"))
+            if prior_abandoned is None:
+                print(f"warning: {path} has a non-numeric 'abandoned' value; treating it as 0",
+                      file=sys.stderr)
+                prior_abandoned = 0
+        # Disk is authoritative: count matches flipped to abandoned for this
+        # pairing. Survives crashes between archive and counter bump, never
+        # double-counts a re-reset, and keeps other pairings out.
+        disk = abandoned_on_disk(pairing=pairing)
+        if disk is not None:
+            abandoned_failed, abandoned_manual = disk
+        elif same_pairing:
+            prior_failed = _to_abandoned(persisted.get("abandoned_failed")) if persisted else 0
+            prior_manual = _to_abandoned(persisted.get("abandoned_manual")) if persisted else 0
+            if prior_failed is None or prior_manual is None:
+                # Legacy summary without a split: keep the old aggregate as manual.
+                abandoned_failed, abandoned_manual = 0, prior_abandoned
+            else:
+                abandoned_failed, abandoned_manual = prior_failed, prior_manual
+        else:
+            abandoned_failed = abandoned_manual = 0
+        if same_pairing and prior_abandoned > abandoned_failed + abandoned_manual:
+            print(f"warning: {path} listed {prior_abandoned} abandoned but only "
+                  f"{abandoned_failed + abandoned_manual} abandoned match record(s) found on disk; "
+                  f"using the on-disk count", file=sys.stderr)
+        abandoned = abandoned_failed + abandoned_manual
+        payload = {
+            "games_requested": games_requested,
+            "games_complete": len(rows),
+            "wins": wins,
+            "draws": draws,
+            "abandoned": abandoned,
+            "abandoned_failed": abandoned_failed,
+            "abandoned_manual": abandoned_manual,
+            "matches": [{"match": number, "result": result} for number, result in rows],
+            "pairing": pairing,
+        }
+        payload["standings"] = standings_line(payload, players)
+        Path(path).write_text(json.dumps(payload, indent=2) + "\n")
+
+
 
 def standings_line(summary, players=None):
     """One-line celebration of a finished (or in-progress) series.
@@ -684,8 +888,8 @@ RESET_TRUNCATE = (
     "moves.txt", "fen.txt", "decision_log.jsonl", "banner.txt", "result.txt",
     "white-model.log", "black-model.log", "series-runner.log", "stage_log.txt",
 )
-# series-summary.json intentionally kept: pairing tally survives reset/retry
-# via _load_persisted_summary in run_series. Do not re-add it here.
+# series-summary.json intentionally kept: pairing tally and abandoned counters
+# survive reset/retry via _load_persisted_summary / write_summary.
 RESET_UNLINK = ("pending.txt", "thinking.txt")
 RESET_PRESERVE = (
     "moves.txt", "decision_log.jsonl", "names.txt", "series-runner.log", "fen.txt",
@@ -693,18 +897,19 @@ RESET_PRESERVE = (
 )
 
 
-def abandon_live_matches(reason="reset"):
+def abandon_live_matches(reason="reset", root=None):
     """Flip any match record still marked ``live`` to ``abandoned``.
 
     ``arcade start`` refuses when the newest match is still ``live``, so
     clearing only the live directory strands the next game behind
     "match-NNN is still live — pass --force to override".
     """
+    root = Path(root) if root is not None else ROOT
     abandoned = []
-    for path in (ROOT / "games/chess").glob("match-*/match.json"):
+    for path in (root / "games/chess").glob("match-*/match.json"):
         try:
             data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
         if data.get("status") != "live":
             continue
@@ -716,17 +921,23 @@ def abandon_live_matches(reason="reset"):
     return abandoned
 
 
-def reset_live(live):
+def reset_live(live, reason="manual reset", players=None):
     """Abandon whatever is in ``live`` and return to a clean pre-game state.
 
     An interrupted game is evidence, so the partial transcript is copied to
-    ``abandoned/<timestamp>/`` before anything is cleared. Returns that path,
-    or ``None`` when there was no game in progress to preserve.
+    ``abandoned/<timestamp>/`` before anything is cleared. Returns the path
+    archived, or ``None`` when there was nothing live to abandon.
 
     Archived matches under ``games/`` are never touched.
+
+    The abandoned tally is rebuilt from match.json on disk by
+    ``write_summary``; this function only flips live matches and archives the
+    transcript. A completed game's leftover ``moves.txt`` is archived for
+    forensics but never counts as abandoned.
     """
     live = Path(live)
     moves = (live / "moves.txt").read_text().split() if (live / "moves.txt").exists() else []
+    changed = abandon_live_matches(reason=reason)
     saved = None
     if moves:
         saved = live / "abandoned" / time.strftime("%Y%m%dT%H%M%S")
@@ -735,7 +946,7 @@ def reset_live(live):
             source = live / name
             if source.exists():
                 shutil.copy2(source, saved / name)
-        (saved / "reason.txt").write_text(f"abandoned at ply {len(moves)} by --reset\n")
+        (saved / "reason.txt").write_text(f"abandoned at ply {len(moves)}: {reason}\n")
     for name in RESET_TRUNCATE:
         path = live / name
         if path.exists():
@@ -744,8 +955,50 @@ def reset_live(live):
         (live / name).unlink(missing_ok=True)
     for stale in live.glob("pending.stale.*.txt"):
         stale.unlink(missing_ok=True)
-    abandon_live_matches()
+    if changed:
+        # A reset should be visible in the summary immediately, not only after
+        # the next game finishes. Rebuild the tally from what's on disk.
+        _sync_abandoned_summary(live / "series-summary.json", players)
     return saved
+
+
+def _sync_abandoned_summary(path, players=None):
+    """Re-derive the abandoned tally in ``path`` from match.json records.
+
+    No-op when the summary can't be read or the disk scan is unavailable.
+    The pairing comes from ``players`` when given, otherwise from the summary's
+    stored ``pairing`` field (the TUI reset path has no player objects handy).
+    """
+    path = Path(path)
+    with _SummaryLock(path):
+        data, error = _read_summary(path)
+        if data is None:
+            if error is None or isinstance(error, FileNotFoundError):
+                return
+            print(f"warning: could not read {path} ({error}); abandoned tally not updated",
+                  file=sys.stderr)
+            return
+        pairing = _pairing_of(players) if players is not None else (data.get("pairing") or _summary_pairing(data))
+        stored = _summary_pairing(data)
+        if players is not None and stored and stored != pairing:
+            return
+        if not pairing:
+            # No pairing to scope the scan to: counting every match abandoned
+            # across all pairings would misattribute other series' resets.
+            return
+        disk = abandoned_on_disk(pairing=pairing)
+        if disk is None:
+            return
+        failed, manual = disk
+        data["abandoned_failed"] = failed
+        data["abandoned_manual"] = manual
+        data["abandoned"] = failed + manual
+        data["pairing"] = pairing
+        try:
+            path.write_text(json.dumps(data, indent=2) + "\n")
+        except OSError as exc:
+            print(f"warning: could not write {path} ({exc}); abandoned tally not updated",
+                  file=sys.stderr)
 
 
 def apply_effort_override(players, effort):
@@ -792,6 +1045,12 @@ def parse_args():
         "--reset",
         action="store_true",
         help="abandon an interrupted live game (kept under abandoned/) and start clean",
+    )
+    parser.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=3,
+        help="stop the series after this many games in a row are abandoned (0 disables the breaker)",
     )
     parser.add_argument(
         "--continue-on-failure",
@@ -844,7 +1103,7 @@ def run_series():
     if args.reset:
         if args.resume_live:
             raise ValueError("--reset and --resume-live are mutually exclusive")
-        saved = reset_live(live_dir)
+        saved = reset_live(live_dir, players=players)
         print(f"reset: abandoned transcript kept at {saved}" if saved else "reset: live directory was already clean")
     if args.start_index < 1 or args.start_index > args.games:
         raise SystemExit("--start-index must be between 1 and --games")
@@ -852,23 +1111,16 @@ def run_series():
         # Same pairing + persisted summary -> keep the counter running instead
         # of resetting to 0. Different pairing -> fresh start.
         persisted = _load_persisted_summary(summary, players)
-        if persisted is not None:
-            persisted_names = set()
-            for row in persisted.get("matches") or []:
-                parts = (row.get("result") or "").split()
-                if len(parts) == 3:
-                    persisted_names.add(parts[0])
-                    persisted_names.add(parts[2])
-            wanted_names = {player["name"] for player in players}
-            if not persisted.get("matches") or persisted_names == wanted_names:
-                completed = [(row["match"], row["result"]) for row in persisted["matches"]]
-                if series_log.exists() and series_log.read_text().strip():
-                    append(series_log, "---")
-                append(series_log, f"CONTINUING {wanted_names} at {len(completed)} complete (from {summary.name})")
-            else:
-                series_log.write_text("")
-                completed = []
+        wanted_names = {player["name"] for player in players}
+        persisted_pairing = set(_summary_pairing(persisted)) if persisted else set()
+        if persisted is not None and (not persisted_pairing or persisted_pairing == wanted_names):
+            completed = [(row["match"], row["result"]) for row in persisted.get("matches", [])]
+            if series_log.exists() and series_log.read_text().strip():
+                append(series_log, "---")
+            append(series_log, f"CONTINUING {wanted_names} at {len(completed)} complete (from {summary.name})")
         else:
+            # Different pairing (or unreadable summary): start fresh rather than
+            # inherit the other pairing's standings and abandoned tally.
             series_log.write_text("")
             completed = []
     else:
@@ -878,6 +1130,9 @@ def run_series():
         append(series_log, f"EFFORT override: {args.effort} (replaces config for this run)")
     resume_live = args.resume_live
     failures = 0
+    consecutive_failures = 0
+    max_consecutive = getattr(args, "max_consecutive_failures", 3)
+    stopped_early = False
     for game_index in range(args.start_index, args.games + 1):
         if game_index % 2:
             white, black = players
@@ -888,32 +1143,40 @@ def run_series():
                 live_dir, game_index, args.games, white, black, series_log,
                 resume_live=resume_live,
             ))
+            consecutive_failures = 0
         except GameFailed as exc:
             if not getattr(args, "continue_on_failure", True):
                 raise
             failures += 1
-            # Abandon this game's match.json so the next arcade start isn't
-            # blocked by a still-live record, keep the partial transcript for
-            # forensics, and advance to the next match-NNN.
-            abandoned = abandon_live_matches(reason=f"game failed: {exc.cause}")
-            tag = abandoned[0] if abandoned else f"match-{exc.match_number:03d}"
+            consecutive_failures += 1
+            # Abandon this game's match.json (via reset_live) so the next arcade
+            # start isn't blocked by a still-live record, keep the partial
+            # transcript for forensics, and tally the abandon in the summary.
+            tag = f"match-{exc.match_number:03d}"
             append(series_log, f"GAME {game_index}/{args.games} {tag} ABANDONED after retries: {exc.cause}")
             print(f"game {game_index} abandoned ({tag}): {exc.cause} — continuing series", file=sys.stderr)
-            # Reset live dir for next game, preserving what failed for debugging
-            saved = None
             try:
-                saved = reset_live(live_dir)
+                saved = reset_live(live_dir, reason=f"game failed: {exc.cause}", players=players)
             except Exception as reset_exc:  # noqa: BLE001 - best-effort cleanup
+                saved = None
                 append(series_log, f"  (reset after failure also failed: {reset_exc})")
             if saved:
                 append(series_log, f"  abandoned transcript kept at {saved}")
             # Don't count this game as completed; write summary from real results.
-            write_summary(summary, completed, args.games, players, failures=failures)
+            # The abandoned tally is rebuilt from match.json on disk in write_summary.
+            write_summary(summary, completed, args.games, players)
             resume_live = False
+            if max_consecutive and consecutive_failures >= max_consecutive:
+                append(series_log, f"STOPPING after {consecutive_failures} consecutive abandoned games (--max-consecutive-failures={max_consecutive}); {len(completed)}/{args.games} games complete")
+                print(f"stopping series after {consecutive_failures} consecutive abandoned games ({len(completed)}/{args.games} complete)", file=sys.stderr)
+                stopped_early = True
+                break
             continue
         resume_live = False
-        write_summary(summary, completed, args.games, players, failures=failures)
-    if failures:
+        write_summary(summary, completed, args.games, players)
+    if stopped_early:
+        append(series_log, f"SERIES STOPPED EARLY: {len(completed)}/{args.games} games complete ({failures} abandoned after retries)")
+    elif failures:
         append(series_log, f"SERIES COMPLETE: {args.games} games ({failures} abandoned after retries)")
     else:
         append(series_log, f"SERIES COMPLETE: {args.games} games")
@@ -926,6 +1189,9 @@ def run_series():
             players,
         )
     append(series_log, f"STANDINGS: {final}")
+    if stopped_early:
+        print(f"SERIES STOPPED EARLY: {len(completed)}/{args.games} games complete — {final}", file=sys.stderr)
+        raise SystemExit(2)
     print(f"SERIES COMPLETE: {args.games} games — {final}")
 
 

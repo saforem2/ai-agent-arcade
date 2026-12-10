@@ -6,14 +6,15 @@ The four theme definitions below mirror
 ``ansi-light`` the muted 256-color tones that blend with the terminal
 colorscheme.
 
-Unlike pbs-tui (which defaults to ``pbs-dark``), the arcade defaults to
-the ``ansi-*`` pair and picks light vs dark from the terminal background,
-so the TUI matches the terminal out of the box. Detection order:
-``COLORFGBG`` first (instant, when the terminal sets it), then a direct
-OSC 11 query to the terminal (works almost everywhere ``COLORFGBG`` is
-absent, e.g. Kitty/Ghostty/multiplexers with passthrough), then dark.
-An explicit ``--theme`` flag or ``ARCADE_THEME`` env var overrides
-detection; the command palette can still switch at runtime.
+Detection: on macOS the system appearance (``defaults read -g
+AppleInterfaceStyle``) is the source of truth for light vs dark — kitty and
+herdr both auto-switch from it, and herdr panes answer neither COLORFGBG nor
+OSC 11. Otherwise COLORFGBG is trusted, then OSC 11, then dark. An explicit
+``--theme`` / ``ARCADE_THEME`` wins over all of it. ``detect_appearance`` is
+re-polled at runtime so the app follows OS light/dark flips without restart;
+setting ``ARCADE_THEME`` disables the follow. At runtime the OSC 11 probe is
+never used (it would fight the TUI for the tty); with no macOS/COLORFGBG
+signal ``detect_appearance`` returns ``None`` and the startup theme is kept.
 """
 
 from __future__ import annotations
@@ -144,9 +145,6 @@ def parse_osc11_background(raw: bytes) -> tuple[int, int, int] | None:
     return red, green, blue
 
 
-def _luminance(red: int, green: int, blue: int) -> float:
-    return (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255
-
 
 def query_terminal_background(timeout: float = 0.2) -> tuple[int, int, int] | None:
     """Ask the terminal for its background colour (OSC 11).
@@ -199,22 +197,58 @@ def query_terminal_background(timeout: float = 0.2) -> tuple[int, int, int] | No
         except OSError:
             pass
 
+def _luminance(red: int, green: int, blue: int) -> float:
+    return (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255
 
-def detect_ansi_theme() -> str:
-    """Return ``ansi-light`` on a light terminal, else ``ansi-dark``.
 
-    ``COLORFGBG`` (``fg;bg`` with 256-color indices) wins when present.
-    Otherwise the terminal itself is asked via OSC 11 and its background
-    luminance decides (threshold 0.5). Anything silent or unparseable
-    falls back to dark, preserving the TUI's historical dark look.
+def macos_appearance() -> str | None:
+    """Return 'light'/'dark' from the macOS global interface style, else None.
+
+    kitty and herdr both auto-switch from this (see ~/.config/kitty/sync-theme),
+    and unlike COLORFGBG / OSC 11 it answers inside herdr panes. An absent
+    AppleInterfaceStyle key means the macOS default (light).
     """
+    if os.environ.get("ARCADE_THEME_IGNORE_OS"):
+        return None
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            ["defaults", "read", "-g", "AppleInterfaceStyle"],
+            capture_output=True,
+            timeout=0.2,
+        )
+    except Exception:
+        return None
+    text = (out.stdout or b"").decode("utf-8", "replace").strip().lower()
+    if out.returncode == 0:
+        return "dark" if text == "dark" else "light"
+    return "light"
+
+
+def detect_appearance(*, probe: bool = False) -> str | None:
+    """'light', 'dark', or ``None`` when no signal is available.
+
+    Order: macOS appearance, then COLORFGBG, then (startup only, ``probe=True``)
+    an OSC 11 query. ``None`` means "no runtime signal" — callers must keep
+    whatever theme they already chose instead of falling back to dark.
+    """
+    mac = macos_appearance()
+    if mac is not None:
+        return mac
     colorfgbg = _colorfgbg_is_light()
     if colorfgbg is not None:
-        return "ansi-light" if colorfgbg else "ansi-dark"
-    probed = query_terminal_background()
-    if probed is not None and _luminance(*probed) > 0.5:
-        return "ansi-light"
-    return "ansi-dark"
+        return "light" if colorfgbg else "dark"
+    if probe:
+        probed = query_terminal_background()
+        if probed is not None:
+            return "light" if _luminance(*probed) > 0.5 else "dark"
+    return None
+
+
+def detect_ansi_theme() -> str:
+    """Return ``ansi-light`` on a light terminal, else ``ansi-dark``."""
+    return "ansi-light" if detect_appearance(probe=True) == "light" else "ansi-dark"
 
 
 def resolve_theme(explicit: str | None = None) -> str:
@@ -233,7 +267,9 @@ __all__ = [
     "PBS_DARK_THEME",
     "PBS_LIGHT_THEME",
     "THEME_NAMES",
+    "detect_appearance",
     "detect_ansi_theme",
+    "macos_appearance",
     "parse_osc11_background",
     "query_terminal_background",
     "resolve_theme",

@@ -40,14 +40,17 @@ case "$1" in
     # older deploy so an already-live room isn't broken mid-match by the rename.
     HOST_FILE="$D/host.txt"
     [ -f "$HOST_FILE" ] || HOST_FILE="$D/director.txt"
+    if [ ! -f "$HOST_FILE" ]; then
+      # No host seated: the caller applies moves itself (the series runner stages and
+      # applies in-process) or no host is wanted. Nothing to notify.
+      exit "$status"
+    fi
     if [ "$status" -ne 0 ]; then
       echo "HOST NOT NOTIFIED (stage failed)"
     elif [ -f "$D/result.txt" ]; then
       echo "HOST NOT NOTIFIED (gameover)"
     elif [ ! -s "$D/pending.txt" ]; then
       echo "HOST NOT NOTIFIED (pending cleared before receipt)"
-    elif [ ! -f "$HOST_FILE" ]; then
-      echo "HOST NOT NOTIFIED (no host.txt)"
     elif ! command -v herdr >/dev/null 2>&1; then
       echo "HOST NOT NOTIFIED (herdr missing)"
     else
