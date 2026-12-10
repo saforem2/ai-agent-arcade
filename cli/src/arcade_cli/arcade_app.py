@@ -802,6 +802,10 @@ class ArcadeApp(App):
             current = detect()  # macOS defaults + COLORFGBG only: no tty probe while the TUI owns it
         except Exception:
             return
+        if current is None:
+            # No runtime signal (e.g. no macOS defaults and no COLORFGBG): keep
+            # whatever the startup probe picked instead of flipping to dark.
+            return
         if current == getattr(self, "_theme_appearance", None):
             return
         self._theme_appearance = current

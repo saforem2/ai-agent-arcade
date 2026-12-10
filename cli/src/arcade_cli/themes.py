@@ -12,7 +12,9 @@ herdr both auto-switch from it, and herdr panes answer neither COLORFGBG nor
 OSC 11. Otherwise COLORFGBG is trusted, then OSC 11, then dark. An explicit
 ``--theme`` / ``ARCADE_THEME`` wins over all of it. ``detect_appearance`` is
 re-polled at runtime so the app follows OS light/dark flips without restart;
-setting ``ARCADE_THEME`` disables the follow.
+setting ``ARCADE_THEME`` disables the follow. At runtime the OSC 11 probe is
+never used (it would fight the TUI for the tty); with no macOS/COLORFGBG
+signal ``detect_appearance`` returns ``None`` and the startup theme is kept.
 """
 
 from __future__ import annotations
@@ -224,13 +226,12 @@ def macos_appearance() -> str | None:
     return "light"
 
 
-def detect_appearance(*, probe: bool = False) -> str:
-    """'light' or 'dark', best effort: macOS appearance, then COLORFGBG, then OSC 11.
+def detect_appearance(*, probe: bool = False) -> str | None:
+    """'light', 'dark', or ``None`` when no signal is available.
 
-    ``probe=True`` additionally asks the terminal via OSC 11. Only the startup
-    path passes True: the probe puts the tty in raw mode and reads it directly,
-    so it must not run while the TUI owns the terminal. Runtime polling calls
-    this with the default ``probe=False`` and only ever sees macOS/COLORFGBG.
+    Order: macOS appearance, then COLORFGBG, then (startup only, ``probe=True``)
+    an OSC 11 query. ``None`` means "no runtime signal" — callers must keep
+    whatever theme they already chose instead of falling back to dark.
     """
     mac = macos_appearance()
     if mac is not None:
@@ -242,7 +243,7 @@ def detect_appearance(*, probe: bool = False) -> str:
         probed = query_terminal_background()
         if probed is not None:
             return "light" if _luminance(*probed) > 0.5 else "dark"
-    return "dark"
+    return None
 
 
 def detect_ansi_theme() -> str:

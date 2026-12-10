@@ -413,10 +413,30 @@ def test_detect_ansi_theme_reads_macos_appearance_then_fallbacks(monkeypatch):
     monkeypatch.setenv("COLORFGBG", "15;0")
     assert themes.detect_ansi_theme() == "ansi-dark"
 
-    # nothing answers anywhere: dark
+    # nothing answers anywhere: dark at startup, None at runtime
     monkeypatch.delenv("COLORFGBG", raising=False)
     monkeypatch.setattr(themes, "query_terminal_background", lambda *a, **k: None)
     assert themes.detect_ansi_theme() == "ansi-dark"
+    assert themes.detect_appearance() is None
+    assert themes.detect_appearance(probe=True) is None
+
+
+def test_detect_appearance_ignores_probe_unless_asked(monkeypatch):
+    import arcade_cli.themes as themes
+
+    calls = []
+
+    def fake_probe(*a, **k):
+        calls.append(True)
+        return (238, 238, 238)
+
+    monkeypatch.setattr(themes, "macos_appearance", lambda: None)
+    monkeypatch.delenv("COLORFGBG", raising=False)
+    monkeypatch.setattr(themes, "query_terminal_background", fake_probe)
+    assert themes.detect_appearance() is None
+    assert calls == []  # runtime path never touches the tty
+    assert themes.detect_appearance(probe=True) == "light"
+    assert calls == [True]
 
 
 def test_macos_appearance_reads_apple_interface_style(monkeypatch):
