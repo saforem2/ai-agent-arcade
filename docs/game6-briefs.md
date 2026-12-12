@@ -1,3 +1,8 @@
+> **Historical record, not a reference.** This document captures the design
+> intent at the time it was written. The code has moved since then — see
+> `README.md` for current behavior and `git log` for changes. Kept for
+> provenance; do not treat paths, flags, or file lists here as authoritative.
+
 # Game 6 seat briefs — GEMINI (White) vs CODEX (Black), KIMI as HOST
 
 Prepared pre-launch; pasted verbatim into fresh herdr sessions after codex
