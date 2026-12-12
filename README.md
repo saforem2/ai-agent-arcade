@@ -214,8 +214,10 @@ the scrollable decision history, and the series log.
 | `b` | Switch board style |
 | `r` | Replay the current game with move animations |
 | `R` | Reset: abandon the live game and start a new one |
+| `y` | Re-run the abandoned game at its original series index, then continue the remaining games |
 | `j` / `k` | Scroll decisions down / up |
 | `g` / `G` | Jump to the newest / oldest decision |
+| `[` / `]` | Narrow / widen the side panel |
 | `p` / `c` | Pause / continue the runner |
 | `q` | Quit, leaving a live match resumable |
 
@@ -345,6 +347,17 @@ uvx ai-agent-arcade-series \
 Add a matchup the same way as the TUI: `uvx ai-agent-arcade-series --config inkling-2 --games 20`
 (or any path/TOML name). Checkout alternative: `uv run python -m arcade_cli.series --games 20 --live-dir "$ARCADE_LIVE"`.
 
+Runner resilience (all optional):
+
+- `timeout_seconds = 900` in a player's TOML table sets that seat's per-request timeout
+  (default 900s; also read as `timeout = ...`). There is no CLI flag for it.
+- Retries after a transport error or empty body: 5 attempts per ply, jittered
+  exponential backoff (~15s → 300s cap), with the sampling temperature re-rolled
+  each retry (0 → 0.4 → 0.7 → 1.0, capped).
+- `--max-consecutive-failures N` stops the series after N games in a row are
+  abandoned (default 3; `0` disables). Exit code is 2 and the log says
+  `SERIES STOPPED EARLY` rather than reporting a full run.
+
 
 
 The runner writes:
@@ -421,6 +434,17 @@ The full engine suite:
 uv run --with pytest --with chess --directory cli \
   python -m pytest ../engine/ tests/ -q
 ```
+
+## Docs
+
+`README.md` is the reference for current behavior. `docs/` holds dated
+design notes and retros — historical record, not current spec (each file is
+banner-marked as such):
+
+- `docs/cli-brief.md`, `docs/match-state-spec.md` — original CLI/state design
+- `docs/design-history.md`, `docs/game6-briefs.md`, `docs/xiangqi-design-brief.md` — design cycles
+- `docs/retro-game5/`, `docs/retro-game6/` — per-seat game retros
+- `docs/scoreboard.json` — machine-readable scoreboard behind the table above (regenerate with `scripts/scoreboard.py`)
 
 ## Acknowledgements
 

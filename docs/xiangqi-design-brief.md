@@ -1,3 +1,8 @@
+> **Historical record, not a reference.** This document captures the design
+> intent at the time it was written. The code has moved since then — see
+> `README.md` for current behavior and `git log` for changes. Kept for
+> provenance; do not treat paths, flags, or file lists here as authoritative.
+
 # Xiangqi Board — Design Brief (decision)
 
 Status: DECIDED, 2026-08-10. Supersedes the recommendation in
