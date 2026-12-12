@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-10",
+  "generated": "2026-12-12",
   "source": "games/chess/match-*/match.json",
   "presets": {
     "GPT-OSS-120B / INKLING-BF16": {
@@ -23,13 +23,13 @@
         "INKLING-2"
       ],
       "wins": {
-        "ERGO": 2,
-        "INKLING-2": 1
+        "ERGO": 4,
+        "INKLING-2": 7
       },
-      "draws": 0,
-      "games": 3,
-      "abandoned_failed": 3,
-      "abandoned_manual": 0
+      "draws": 3,
+      "games": 14,
+      "abandoned_failed": 5,
+      "abandoned_manual": 1
     },
     "muse-inkling2": {
       "matched_config": "muse-inkling2",
