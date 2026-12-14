@@ -482,7 +482,7 @@ class ArcadeApp(App):
     # into the next render and shrinking from 64×30 to 34×21.
     # The canonical renderer already centers within the supplied width. Textual
     # must left-anchor those lines or it centers their leading padding again.
-    #board { width: 100%; height: 100%; content-align: center middle; text-style: bold; }
+    #board { width: 100%; height: 100%; content-align: left middle; text-style: bold; }
     #side { width: 36%; min-width: 46; max-width: 64; height: 1fr; }
     #left { width: 40; height: 1fr; }
     #left .panel { margin-left: 0; margin-bottom: 1; }
@@ -610,6 +610,8 @@ class ArcadeApp(App):
         self.runner_error_rendered = False
         self.replaying = False
         self._tier = ""
+        self._layout_running = False
+        self._layout_pending: int | None = None
 
     def compose(self) -> ComposeResult:
         self._match_body = Static("", id="match-body", markup=True)
@@ -645,31 +647,56 @@ class ArcadeApp(App):
         return "medium"
 
     async def _apply_layout(self, width: int) -> None:
-        tier = self._layout_tier(width)
-        if tier == self._tier:
+        # Resize bursts queue overlapping call_after_refresh callbacks, so
+        # serialize: a concurrent caller records the latest width and the
+        # running call applies it after finishing the current move.
+        if self._layout_running:
+            self._layout_pending = width
             return
-        self._tier = tier
-        screen = self.screen
-        for name in ("wide", "medium", "narrow"):
-            screen.set_class(name == tier, f"layout-{name}")
-        for widget in (self._match, self._decisions, self._events):
-            if widget.parent is not None:
-                await widget.remove()
-        if tier == "wide":
-            left, side = self.query_one("#left"), self.query_one("#side")
-            await left.mount(self._match)
-            await left.mount(self._events)
-            await side.mount(self._decisions)
-        elif tier == "medium":
-            side = self.query_one("#side")
-            await side.mount(self._match)
-            await side.mount(self._decisions)
-            await self.query_one("#body").mount(self._events)
-        else:
-            await self.query_one("#tab-match", TabPane).mount(self._match)
-            await self.query_one("#tab-log", TabPane).mount(self._events)
-            await self.query_one("#narrow-col").mount(self._decisions)
-        self.refresh_state()
+        self._layout_running = True
+        try:
+            while True:
+                self._layout_pending = None
+                tier = self._layout_tier(width)
+                if tier != self._tier:
+                    self._tier = tier
+                    screen = self.screen
+                    for name in ("wide", "medium", "narrow"):
+                        screen.set_class(name == tier, f"layout-{name}")
+                    for widget in (self._match, self._decisions, self._events):
+                        if widget.parent is not None:
+                            await widget.remove()
+                    if tier == "wide":
+                        left, side = self.query_one("#left"), self.query_one("#side")
+                        await left.mount(self._match)
+                        await left.mount(self._events)
+                        await side.mount(self._decisions)
+                    elif tier == "medium":
+                        side = self.query_one("#side")
+                        await side.mount(self._match)
+                        await side.mount(self._decisions)
+                        await self.query_one("#body").mount(self._events)
+                    else:
+                        await self.query_one("#tab-match", TabPane).mount(self._match)
+                        await self.query_one("#tab-log", TabPane).mount(self._events)
+                        await self.query_one("#narrow-col").mount(self._decisions)
+                    # Removing a scroll container detaches its children in
+                    # Textual; after a tier move the inner Statics must be
+                    # re-mounted or the pane stays blank while
+                    # refresh_state() writes into a detached widget.
+                    for container, body in (
+                        (self._match, self._match_body),
+                        (self._decisions, self._decision),
+                        (self._events, self._events_body),
+                    ):
+                        if body.parent is None:
+                            await container.mount(body)
+                    self.refresh_state()
+                if self._layout_pending is None:
+                    break
+                width = self._layout_pending
+        finally:
+            self._layout_running = False
 
     def on_mount(self) -> None:
         self.title = "AI AGENT ARCADE"
@@ -898,8 +925,7 @@ class ArcadeApp(App):
         self.notify(f"Following system appearance: {current}")
 
     def on_resize(self, event) -> None:
-        if self._layout_tier(event.size.width) != self._tier:
-            self.call_after_refresh(self._apply_layout, event.size.width)
+        self.call_after_refresh(self._apply_layout, event.size.width)
 
     def refresh_state(self) -> None:
         names = read_text(self.live / "names.txt").split()

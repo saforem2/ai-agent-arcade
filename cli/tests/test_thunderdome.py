@@ -278,6 +278,27 @@ async def test_textual_app_renders_single_pane_state():
 
 
 @pytest.mark.asyncio
+async def test_tier_switches_keep_panel_bodies_mounted():
+    live = Path(__file__).resolve().parents[2] / "games/chess/match-009"
+    app = ArcadeApp(live, 20, 1, True, run_matches=False)
+
+    async with app.run_test(size=(180, 46)) as pilot:
+        # Crossing a tier boundary must not strand the scroll panes' inner
+        # Statics: Textual's remove() detaches children, so the regression
+        # this guards against leaves every panel empty after the first resize.
+        for width in (180, 150, 100, 119, 120, 179, 200, 90, 200):
+            await pilot.resize_terminal(width, 46)
+            await pilot.pause()
+            app.refresh_state()
+            await pilot.pause()
+
+            assert app.query_one("#match-body").parent is not None
+            assert app.query_one("#decision").parent is not None
+            assert app.query_one("#events-body").parent is not None
+            assert len(app.query_one("#match").children) == 1
+
+
+@pytest.mark.asyncio
 async def test_decision_history_is_scrollable_and_navigable():
     live = Path(__file__).resolve().parents[2] / "games/chess/match-009"
     app = ArcadeApp(live, 20, 1, True)
