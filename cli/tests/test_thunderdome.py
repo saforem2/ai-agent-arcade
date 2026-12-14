@@ -75,7 +75,10 @@ async def test_original_board_keeps_the_full_board_pane_after_content_renders():
         board_wrap = app.query_one("#board-wrap")
 
         assert board.size == board_wrap.size
-        assert (board.renderer.CW, board.renderer.CH) == (8, 4)
+        # 150x46 pane fits the 11x5 tier of GEOM (93 cols + label gutter);
+        # the footer's removal freed a row, so the taller tier now wins.
+        # Keep this in sync with the tier table in engine/tui_dots.py.
+        assert (board.renderer.CW, board.renderer.CH) == (11, 5)
 
 
 def test_original_board_uses_canonical_engine_renderer():
@@ -198,7 +201,7 @@ async def test_replay_reveals_match_and_decisions_progressively():
         app.start_replay()
         await pilot.pause()
 
-        assert "ply 0" in str(app.query_one("#match", Static).content)
+        assert "ply 0" in str(app.query_one("#match-body", Static).content)
         assert "Waiting for the first move" in str(app.query_one("#decision", Static).content)
 
         # Two moves in, the sidebar must show exactly those two decisions.
@@ -215,7 +218,7 @@ async def test_replay_reveals_match_and_decisions_progressively():
         assert "ply 2" in decisions
         assert "ply 3" not in decisions
         assert full[0]["rationale"][:30] in decisions
-        assert "ply 2" in str(app.query_one("#match", Static).content)
+        assert "ply 2" in str(app.query_one("#match-body", Static).content)
 
 
 @pytest.mark.asyncio
@@ -269,9 +272,124 @@ async def test_textual_app_renders_single_pane_state():
         await pilot.pause()
         app.refresh_state()
 
-        assert "GPT-OSS-120B" in str(app.query_one("#match").content)
+        assert "GPT-OSS-120B" in str(app.query_one("#match-body").content)
         assert any(char >= "⠀" and char <= "⣿" for char in str(app.query_one("#board").content))
         assert "DECISIONS" in str(app.query_one("#decision").content)
+
+
+@pytest.mark.asyncio
+async def test_tier_switches_keep_panel_bodies_mounted():
+    live = Path(__file__).resolve().parents[2] / "games/chess/match-009"
+    app = ArcadeApp(live, 20, 1, True, run_matches=False)
+
+    async with app.run_test(size=(180, 46)) as pilot:
+        # Crossing a tier boundary must not strand the scroll panes' inner
+        # Statics: Textual's remove() detaches children, so the regression
+        # this guards against leaves every panel empty after the first resize.
+        for width in (180, 150, 100, 119, 120, 179, 200, 90, 200):
+            await pilot.resize_terminal(width, 46)
+            await pilot.pause()
+            app.refresh_state()
+            await pilot.pause()
+
+            assert app.query_one("#match-body").parent is not None
+            assert app.query_one("#decision").parent is not None
+            assert app.query_one("#events-body").parent is not None
+            assert len(app.query_one("#match").children) == 1
+
+
+def archive_copy(tmp_path):
+    live = Path(__file__).resolve().parents[2] / "games/chess/match-009"
+    for name in ("names.txt", "moves.txt"):
+        (tmp_path / name).write_text((live / name).read_text())
+    return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_log_markup_is_rendered_literally(tmp_path):
+    live = archive_copy(tmp_path)
+    (live / "series-runner.log").write_text(
+        "GAME 1/1 ABANDONED last response: [link=https://example.com]foo[/link]\n"
+    )
+    app = ArcadeApp(live, 1, 1, True, run_matches=False)
+
+    async with app.run_test(size=(200, 46)) as pilot:
+        await pilot.pause()
+        app.refresh_state()
+        await pilot.pause()
+
+        assert "[link=https://example.com]foo[/link]" in str(app.query_one("#events-body").content)
+
+
+@pytest.mark.asyncio
+async def test_tier_classes_stay_on_main_screen_with_palette_open():
+    live = Path(__file__).resolve().parents[2] / "games/chess/match-009"
+    app = ArcadeApp(live, 20, 1, True, run_matches=False)
+
+    async with app.run_test(size=(150, 46)) as pilot:
+        await pilot.pause()
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        await pilot.resize_terminal(200, 46)
+        await pilot.pause()
+        app.refresh_state()
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+
+        main = app.screen
+        assert app._tier == "wide"
+        assert "layout-wide" in main.classes
+        assert app.query_one("#left").display
+
+
+@pytest.mark.asyncio
+async def test_side_width_resize_starts_from_rendered_width():
+    live = Path(__file__).resolve().parents[2] / "games/chess/match-009"
+    app = ArcadeApp(live, 20, 1, True, run_matches=False)
+
+    async with app.run_test(size=(200, 46)) as pilot:
+        await pilot.pause()
+        side = app.query_one("#side")
+        assert side.size.width == 64
+        assert app._side_width() == side.size.width
+
+
+@pytest.mark.asyncio
+async def test_narrow_log_tab_scrolls_to_newest_when_opened(tmp_path):
+    live = archive_copy(tmp_path)
+    (live / "series-runner.log").write_text(
+        "\n".join(f"line {n}" for n in range(40)) + "\n"
+    )
+    app = ArcadeApp(live, 20, 1, True, run_matches=False)
+
+    async with app.run_test(size=(100, 46)) as pilot:
+        await pilot.pause()
+        app.refresh_state()
+        await pilot.pause()
+        events = app.query_one("#events")
+        assert events.scroll_y == 0
+
+        app.query_one("#tabs").active = "tab-log"
+        await pilot.pause()
+        await pilot.pause()
+
+        assert events.scroll_y > 0
+
+
+@pytest.mark.asyncio
+async def test_empty_log_does_not_show_blank_pane(tmp_path):
+    (tmp_path / "names.txt").write_text("WHITE BLACK\n")
+    (tmp_path / "moves.txt").write_text("e4\n")
+    (tmp_path / "series-runner.log").write_text("")
+    app = ArcadeApp(tmp_path, 1, 1, False, run_matches=False)
+
+    async with app.run_test(size=(200, 46)) as pilot:
+        await pilot.pause()
+        app.refresh_state()
+        await pilot.pause()
+
+        assert not app.query_one("#events").display
 
 
 @pytest.mark.asyncio
@@ -359,7 +477,7 @@ async def test_view_only_archive_reports_complete(tmp_path):
         await pilot.pause()
         app.refresh_state()
 
-        assert "COMPLETE" in str(app.query_one("#match").content)
+        assert "COMPLETE" in str(app.query_one("#match-body").content)
 
 
 def test_match_markup_shows_standings_block_when_complete():
