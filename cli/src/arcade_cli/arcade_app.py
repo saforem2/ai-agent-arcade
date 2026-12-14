@@ -24,7 +24,7 @@ from . import themes
 ROOT = series.resolve_root()
 ENGINE = ROOT / "engine"
 DEFAULT_LIVE = Path(os.environ.get("ARCADE_LIVE", ".ai-agent-arcade/live"))
-_SIDE_MIN, _SIDE_MAX, _SIDE_DEFAULT, _SIDE_STEP = 36, 60, 2, 46
+_SIDE_MIN, _SIDE_MAX, _SIDE_STEP = 36, 64, 46
 
 
 def load_dot_renderer():
@@ -523,11 +523,9 @@ class ArcadeApp(App):
         ("left_square_bracket", "resize_side_narrower", "Narrower"),
     ]
     def _side_width(self) -> int:
-        try:
-            cur = int(str(self.query_one("#side").styles.width).rstrip(" wch%") or _SIDE_DEFAULT)
-        except Exception:
-            cur = _SIDE_DEFAULT
-        return max(_SIDE_MIN, min(_SIDE_MAX, cur))
+        # The CSS width is a percentage, so the rendered width is the only
+        # honest starting point for a resize step.
+        return max(_SIDE_MIN, min(_SIDE_MAX, self.query_one("#side").size.width))
 
     def _set_side_width(self, width: int) -> None:
         self.query_one("#side").styles.width = f"{max(_SIDE_MIN, min(_SIDE_MAX, width))}"
@@ -612,6 +610,7 @@ class ArcadeApp(App):
         self._tier = ""
         self._layout_running = False
         self._layout_pending: int | None = None
+        self.last_event_size = -1
 
     def compose(self) -> ComposeResult:
         self._match_body = Static("", id="match-body", markup=True)
@@ -619,7 +618,7 @@ class ArcadeApp(App):
         self._decision = Static("", id="decision")
         self._decisions = VerticalScroll(self._decision, id="decisions",
                                          classes="panel", can_focus=True)
-        self._events_body = Static("", id="events-body", markup=True)
+        self._events_body = Static("", id="events-body")
         self._events = VerticalScroll(self._events_body, id="events", can_focus=True)
         yield Header(show_clock=True)
         with Vertical(id="body"):
@@ -650,36 +649,55 @@ class ArcadeApp(App):
         # Resize bursts queue overlapping call_after_refresh callbacks, so
         # serialize: a concurrent caller records the latest width and the
         # running call applies it after finishing the current move.
-        if self._layout_running:
-            self._layout_pending = width
+        if not self._running or self._layout_running:
+            self._layout_pending = width if self._layout_running else self._layout_pending
             return
         self._layout_running = True
         try:
-            while True:
+            while self._running:
                 self._layout_pending = None
                 tier = self._layout_tier(width)
                 if tier != self._tier:
                     self._tier = tier
-                    screen = self.screen
+                    # The command palette is a screen too; tier classes must
+                    # stay on the screen that owns the layout containers.
+                    screen = self.default_screen
                     for name in ("wide", "medium", "narrow"):
                         screen.set_class(name == tier, f"layout-{name}")
                     for widget in (self._match, self._decisions, self._events):
                         if widget.parent is not None:
                             await widget.remove()
+                    if not self._running:
+                        break
+                    # Shutdown can prune the target containers while we await
+                    # remove(); mounting into a detached parent raises.
                     if tier == "wide":
-                        left, side = self.query_one("#left"), self.query_one("#side")
-                        await left.mount(self._match)
-                        await left.mount(self._events)
-                        await side.mount(self._decisions)
+                        targets = (self.query_one("#left"), self.query_one("#side"))
                     elif tier == "medium":
-                        side = self.query_one("#side")
-                        await side.mount(self._match)
-                        await side.mount(self._decisions)
-                        await self.query_one("#body").mount(self._events)
+                        targets = (self.query_one("#side"), self.query_one("#body"))
                     else:
-                        await self.query_one("#tab-match", TabPane).mount(self._match)
-                        await self.query_one("#tab-log", TabPane).mount(self._events)
-                        await self.query_one("#narrow-col").mount(self._decisions)
+                        targets = (
+                            self.query_one("#tab-match", TabPane),
+                            self.query_one("#tab-log", TabPane),
+                            self.query_one("#narrow-col"),
+                        )
+                    if not all(target.is_attached for target in targets):
+                        break
+                    if tier == "wide":
+                        left, side = targets
+                        mounted = await self._mount_live(left, self._match, self._events)
+                        mounted = mounted and await self._mount_live(side, self._decisions)
+                    elif tier == "medium":
+                        side, body = targets
+                        mounted = await self._mount_live(side, self._match, self._decisions)
+                        mounted = mounted and await self._mount_live(body, self._events)
+                    else:
+                        tab_match, tab_log, narrow = targets
+                        mounted = await self._mount_live(tab_match, self._match)
+                        mounted = mounted and await self._mount_live(tab_log, self._events)
+                        mounted = mounted and await self._mount_live(narrow, self._decisions)
+                    if not mounted:
+                        break
                     # Removing a scroll container detaches its children in
                     # Textual; after a tier move the inner Statics must be
                     # re-mounted or the pane stays blank while
@@ -690,13 +708,31 @@ class ArcadeApp(App):
                         (self._events, self._events_body),
                     ):
                         if body.parent is None:
-                            await container.mount(body)
+                            if not await self._mount_live(container, body):
+                                break
                     self.refresh_state()
                 if self._layout_pending is None:
                     break
                 width = self._layout_pending
         finally:
             self._layout_running = False
+
+    async def _mount_live(self, container, *widgets) -> bool:
+        """Mount only while the app and target are still alive.
+
+        Shutdown can prune containers between awaits; mounting into a
+        detached parent raises ``MountError``. Treat that as a cue to stop
+        applying the tier, not as an application error.
+        """
+        if not self._running or not container.is_attached:
+            return False
+        try:
+            await container.mount(*widgets)
+        except Exception as error:
+            if not self._running or not container.is_attached:
+                return False
+            raise error
+        return True
 
     def on_mount(self) -> None:
         self.title = "AI AGENT ARCADE"
@@ -928,6 +964,8 @@ class ArcadeApp(App):
         self.call_after_refresh(self._apply_layout, event.size.width)
 
     def refresh_state(self) -> None:
+        if not self._running:
+            return
         names = read_text(self.live / "names.txt").split()
         if len(names) != 2 or not (self.live / "moves.txt").exists():
             return
@@ -984,7 +1022,10 @@ class ArcadeApp(App):
                 standings = series.standings_line(summary)
             except (AttributeError, TypeError, ValueError):
                 standings = None
-        board_widget = self.query_one("#board", BrailleBoard)
+        board_widget = next(iter(self.query(BrailleBoard)), None)
+        if board_widget is None:
+            # Shutdown prunes the board before the rest of the widgets.
+            return
         if board_widget.dark != dark:
             board_widget.dark = dark
         board_widget.update_position(board, snap.white, snap.black, moves)
@@ -1005,14 +1046,23 @@ class ArcadeApp(App):
         events = self._events
         if size != self.last_event_size or (self.runner_error and not self.runner_error_rendered):
             lines = [line for line in read_text(events_path).splitlines() if line.strip()]
-            shown = lines
+            # Log lines contain raw model output; render them literally so
+            # bracketed text can't crash Textual's strict markup parser.
+            body = Text("\n".join(lines))
             if self.runner_error:
-                shown.append(f"[bold red]ERROR[/] {self.runner_error.splitlines()[-1]}")
+                body.append("\nERROR ", style="bold red")
+                body.append(self.runner_error.splitlines()[-1])
                 self.runner_error_rendered = True
-            self._events_body.update("\n".join(shown))
-            events.display = bool(shown)
+            self._events_body.update(body)
+            events.display = bool(lines)
             events.scroll_end(animate=False)
             self.last_event_size = size
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        # LOG was scrolled while hidden (max_scroll_y == 0); tail it once the
+        # newly visible pane has been laid out.
+        if event.pane.id == "tab-log":
+            self.call_after_refresh(self._events.scroll_end, animate=False)
 
 def bundled_configs() -> list[Path]:
     out: list[Path] = []
