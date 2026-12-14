@@ -14,7 +14,7 @@ from pathlib import Path
 import chess
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Header, RichLog, Static
+from textual.widgets import Header, Static, TabbedContent, TabPane
 from rich.text import Text
 
 from . import main as arcade
@@ -273,7 +273,7 @@ def match_markup(board, moves, white, black, game, games, score, status,
         turn = white if board.turn else black
         state = f"{turn} to move" + (" — CHECK" if board.is_check() else "")
 
-    moves_text = "\n".join(reversed(rows[-12:])) if rows else f"[{accent['muted']}]no moves yet[/]"
+    moves_text = "\n".join(reversed(rows)) if rows else f"[{accent['muted']}]no moves yet[/]"
     effective = phase if phase is not None else status
     style = _PHASE_STYLE[dark].get(effective, "bold")
     dot = _PHASE_DOT.get(effective, "●")
@@ -462,36 +462,65 @@ class BrailleBoard(Static):
 class ArcadeApp(App):
     CSS = """
     Screen { background: $background; color: $foreground; }
-    Header, Footer { background: $surface; color: $foreground; }
+    Header { background: $surface; color: $foreground; }
+    HeaderIcon { display: none; }
+    HeaderClock { background: transparent; }
     #body { height: 1fr; }
+    #main { height: 1fr; }
+    #left { width: 40; height: 1fr; }
+    #narrow-col { width: 46; height: 1fr; }
+    /* Tier slots: _apply_layout populates exactly one side column per width. */
+    #left, #narrow-col { display: none; }
+    Screen.layout-wide #left { display: block; }
+    Screen.layout-wide #side { display: block; }
+    Screen.layout-medium #left { display: none; }
+    Screen.layout-narrow #side, Screen.layout-narrow #left { display: none; }
+    Screen.layout-narrow #narrow-col { display: block; }
     #board-wrap { width: 1fr; height: 1fr; align: center middle; border: round $border; }
     # The board widget must retain the entire pane. The renderer then receives
     # stable pane dimensions instead of feeding its content dimensions back
     # into the next render and shrinking from 64×30 to 34×21.
     # The canonical renderer already centers within the supplied width. Textual
     # must left-anchor those lines or it centers their leading padding again.
-    #board { width: 100%; height: 100%; content-align: left middle; text-style: bold; }
-    #side { width: 46; height: 1fr; }
+    #board { width: 100%; height: 100%; content-align: center middle; text-style: bold; }
+    #side { width: 36%; min-width: 46; max-width: 64; height: 1fr; }
+    #left { width: 40; height: 1fr; }
+    #left .panel { margin-left: 0; margin-bottom: 1; }
+    #tabs { height: 1fr; }
+    #tabs TabPane { padding: 0; }
+    #tabs .panel { margin: 0; border: none; height: 1fr; }
     .panel { border: round $border; padding: 1 2; margin-left: 1; }
-    #match { height: 1fr; min-height: 22; }
-    #decisions { height: 1fr; min-height: 16; scrollbar-size: 1 1; }
-    #events { height: 9; }
+    #match { height: auto; scrollbar-size: 1 1; }
+    #match-body { height: auto; }
+    Screen.layout-wide #match { margin-left: 0; margin-bottom: 1; }
+    Screen.layout-wide #match { max-height: 55%; }
+    Screen.layout-medium #match { max-height: 50%; }
+    #decisions { height: 1fr; scrollbar-size: 1 1; }
+    #events { height: 1fr; display: none; margin: 0 1 1 1; padding: 0 1; color: $text-muted; background: $panel; border: round $border; overflow-y: auto; overflow-x: hidden; scrollbar-size: 1 1; }
+    #events-body { height: auto; }
+    #left #events, #tab-log #events { display: block; }
+    Screen.layout-medium #events { height: 6; min-height: 4; }
+    #left #events { height: 1fr; margin-left: 0; }
+    #tab-log #events { height: 1fr; border: none; margin: 0; }
+    #narrow-col #tabs { height: 55%; }
+    #narrow-col #match { height: 1fr; }
+    #narrow-col #decisions { height: 45%; margin-left: 0; margin-top: 1; }
     .title { color: $primary; text-style: bold; }
     """
     BINDINGS = [
         ("q", "quit", "Quit"),
         ("p", "pause", "Pause"),
         ("c", "continue_run", "Continue"),
-        ("b", "toggle_board", "Board style"),
+        ("b", "toggle_board", "Board"),
         ("r", "replay", "Replay"),
-        ("R", "reset", "Reset game"),
-        ("y", "retry_abandoned", "Retry abandoned"),
-        ("j", "decision_down", "Decision down"),
-        ("k", "decision_up", "Decision up"),
-        ("g", "decision_newest", "Latest decision"),
-        ("G", "decision_oldest", "Oldest decision"),
-        ("right_square_bracket", "resize_side_wider", "Wider side panel"),
-        ("left_square_bracket", "resize_side_narrower", "Narrower side panel"),
+        ("R", "reset", "Reset"),
+        ("y", "retry_abandoned", "Retry"),
+        ("j", "decision_down", "Dec down"),
+        ("k", "decision_up", "Dec up"),
+        ("g", "decision_newest", "Latest"),
+        ("G", "decision_oldest", "Oldest"),
+        ("right_square_bracket", "resize_side_wider", "Wider"),
+        ("left_square_bracket", "resize_side_narrower", "Narrower"),
     ]
     def _side_width(self) -> int:
         try:
@@ -580,22 +609,72 @@ class ArcadeApp(App):
         self.runner_error = ""
         self.runner_error_rendered = False
         self.replaying = False
+        self._tier = ""
 
     def compose(self) -> ComposeResult:
+        self._match_body = Static("", id="match-body", markup=True)
+        self._match = VerticalScroll(self._match_body, id="match", classes="panel", can_focus=True)
+        self._decision = Static("", id="decision")
+        self._decisions = VerticalScroll(self._decision, id="decisions",
+                                         classes="panel", can_focus=True)
+        self._events_body = Static("", id="events-body", markup=True)
+        self._events = VerticalScroll(self._events_body, id="events", can_focus=True)
         yield Header(show_clock=True)
-        with Horizontal(id="body"):
-            with Vertical(id="board-wrap"):
-                yield BrailleBoard(style=self.board_style, id="board")
-            with VerticalScroll(id="side"):
-                yield Static(id="match", classes="panel")
-                with VerticalScroll(id="decisions", classes="panel", can_focus=True):
-                    yield Static(id="decision")
-                yield RichLog(id="events", classes="panel", wrap=True, markup=True)
-        yield Footer()
+        with Vertical(id="body"):
+            with Horizontal(id="main"):
+                with Vertical(id="left"):
+                    pass
+                with Vertical(id="board-wrap"):
+                    yield BrailleBoard(style=self.board_style, id="board")
+                with Vertical(id="side"):
+                    pass
+                with Vertical(id="narrow-col"):
+                    with TabbedContent(id="tabs"):
+                        with TabPane("MATCH", id="tab-match"):
+                            pass
+                        with TabPane("LOG", id="tab-log"):
+                            pass
+                    # decisions mounted below the tabs in the narrow tier
+        # #events is mounted by _apply_layout into its tier slot.
+
+    def _layout_tier(self, width: int) -> str:
+        if width >= 180:
+            return "wide"
+        if width < 120:
+            return "narrow"
+        return "medium"
+
+    async def _apply_layout(self, width: int) -> None:
+        tier = self._layout_tier(width)
+        if tier == self._tier:
+            return
+        self._tier = tier
+        screen = self.screen
+        for name in ("wide", "medium", "narrow"):
+            screen.set_class(name == tier, f"layout-{name}")
+        for widget in (self._match, self._decisions, self._events):
+            if widget.parent is not None:
+                await widget.remove()
+        if tier == "wide":
+            left, side = self.query_one("#left"), self.query_one("#side")
+            await left.mount(self._match)
+            await left.mount(self._events)
+            await side.mount(self._decisions)
+        elif tier == "medium":
+            side = self.query_one("#side")
+            await side.mount(self._match)
+            await side.mount(self._decisions)
+            await self.query_one("#body").mount(self._events)
+        else:
+            await self.query_one("#tab-match", TabPane).mount(self._match)
+            await self.query_one("#tab-log", TabPane).mount(self._events)
+            await self.query_one("#narrow-col").mount(self._decisions)
+        self.refresh_state()
 
     def on_mount(self) -> None:
         self.title = "AI AGENT ARCADE"
-        self.sub_title = "referee-verified model chess"
+        self.call_after_refresh(self._apply_layout, self.size.width)
+        self.sub_title = "referee-verified model chess   ·   ctrl+p commands"
         self.live.mkdir(parents=True, exist_ok=True)
         if self.run_matches:
             self.start_runner()
@@ -771,16 +850,16 @@ class ArcadeApp(App):
         self.refresh_state()
 
     def action_decision_down(self) -> None:
-        self.query_one("#decisions", VerticalScroll).scroll_relative(y=5, animate=False)
+        self._decisions.scroll_relative(y=5, animate=False)
 
     def action_decision_up(self) -> None:
-        self.query_one("#decisions", VerticalScroll).scroll_relative(y=-5, animate=False)
+        self._decisions.scroll_relative(y=-5, animate=False)
 
     def action_decision_newest(self) -> None:
-        self.query_one("#decisions", VerticalScroll).scroll_end(animate=False)
+        self._decisions.scroll_end(animate=False)
 
     def action_decision_oldest(self) -> None:
-        self.query_one("#decisions", VerticalScroll).scroll_home(animate=False)
+        self._decisions.scroll_home(animate=False)
 
     def on_unmount(self) -> None:
         self.stop_runner()
@@ -817,6 +896,10 @@ class ArcadeApp(App):
         self.is_light = current == "light"
         self.refresh_state()
         self.notify(f"Following system appearance: {current}")
+
+    def on_resize(self, event) -> None:
+        if self._layout_tier(event.size.width) != self._tier:
+            self.call_after_refresh(self._apply_layout, event.size.width)
 
     def refresh_state(self) -> None:
         names = read_text(self.live / "names.txt").split()
@@ -882,27 +965,27 @@ class ArcadeApp(App):
         thinking = None
         if status in ("running", "paused") and not self.replaying:
             thinking = read_thinking(self.live)
-        self.query_one("#match", Static).update(match_markup(
+        self._match_body.update(match_markup(
             board, moves, snap.white, snap.black, snap.game, snap.games, snap.score, snap.status,
             standings=standings, dark=dark, thinking=thinking, phase=snap.phase,
         ))
         if len(history) != self.last_decision_count or not self.decisions_rendered:
-            self.query_one("#decision", Static).update(decision_markup(history, dark=dark))
-            self.query_one("#decisions", VerticalScroll).scroll_end(animate=False)
+            self._decision.update(decision_markup(history, dark=dark))
+            self._decisions.scroll_end(animate=False)
             self.last_decision_count = len(history)
             self.decisions_rendered = True
         events_path = self.live / "series-runner.log"
         size = events_path.stat().st_size if events_path.exists() else 0
+        events = self._events
         if size != self.last_event_size or (self.runner_error and not self.runner_error_rendered):
-            lines = read_text(events_path).splitlines()
-            events = self.query_one("#events", RichLog)
-            events.clear()
-            events.write("[bold $primary]SERIES[/]")
-            for line in lines[-8:]:
-                events.write(line)
+            lines = [line for line in read_text(events_path).splitlines() if line.strip()]
+            shown = lines
             if self.runner_error:
-                events.write(f"[bold red]ERROR[/] {self.runner_error.splitlines()[-1]}")
+                shown.append(f"[bold red]ERROR[/] {self.runner_error.splitlines()[-1]}")
                 self.runner_error_rendered = True
+            self._events_body.update("\n".join(shown))
+            events.display = bool(shown)
+            events.scroll_end(animate=False)
             self.last_event_size = size
 
 def bundled_configs() -> list[Path]:

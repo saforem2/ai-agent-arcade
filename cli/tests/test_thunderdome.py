@@ -75,7 +75,10 @@ async def test_original_board_keeps_the_full_board_pane_after_content_renders():
         board_wrap = app.query_one("#board-wrap")
 
         assert board.size == board_wrap.size
-        assert (board.renderer.CW, board.renderer.CH) == (8, 4)
+        # 150x46 pane fits the 11x5 tier of GEOM (93 cols + label gutter);
+        # the footer's removal freed a row, so the taller tier now wins.
+        # Keep this in sync with the tier table in engine/tui_dots.py.
+        assert (board.renderer.CW, board.renderer.CH) == (11, 5)
 
 
 def test_original_board_uses_canonical_engine_renderer():
@@ -198,7 +201,7 @@ async def test_replay_reveals_match_and_decisions_progressively():
         app.start_replay()
         await pilot.pause()
 
-        assert "ply 0" in str(app.query_one("#match", Static).content)
+        assert "ply 0" in str(app.query_one("#match-body", Static).content)
         assert "Waiting for the first move" in str(app.query_one("#decision", Static).content)
 
         # Two moves in, the sidebar must show exactly those two decisions.
@@ -215,7 +218,7 @@ async def test_replay_reveals_match_and_decisions_progressively():
         assert "ply 2" in decisions
         assert "ply 3" not in decisions
         assert full[0]["rationale"][:30] in decisions
-        assert "ply 2" in str(app.query_one("#match", Static).content)
+        assert "ply 2" in str(app.query_one("#match-body", Static).content)
 
 
 @pytest.mark.asyncio
@@ -269,7 +272,7 @@ async def test_textual_app_renders_single_pane_state():
         await pilot.pause()
         app.refresh_state()
 
-        assert "GPT-OSS-120B" in str(app.query_one("#match").content)
+        assert "GPT-OSS-120B" in str(app.query_one("#match-body").content)
         assert any(char >= "⠀" and char <= "⣿" for char in str(app.query_one("#board").content))
         assert "DECISIONS" in str(app.query_one("#decision").content)
 
@@ -359,7 +362,7 @@ async def test_view_only_archive_reports_complete(tmp_path):
         await pilot.pause()
         app.refresh_state()
 
-        assert "COMPLETE" in str(app.query_one("#match").content)
+        assert "COMPLETE" in str(app.query_one("#match-body").content)
 
 
 def test_match_markup_shows_standings_block_when_complete():

@@ -71,7 +71,7 @@ MOVES, BANNER, CTL = D / 'moves.txt', D / 'banner.txt', D / 'ctl'
 # descending size; each is (chars across a square, char rows down a square).
 # The 10x12 masters remain the source artwork; larger cells resample those
 # silhouettes while preserving their contours and the field's dot geometry.
-GEOM = ((10, 5), (9, 5), (8, 4), (7, 4), (6, 3), (5, 3), (4, 2), (3, 2))
+GEOM = ((11, 5), (10, 5), (9, 5), (11, 4), (10, 4), (9, 4), (8, 4), (7, 4), (6, 3), (5, 3), (4, 2), (3, 2))
 # cozy caps the same descending list at (4, 2) = 8x8 dots/square, so the board
 # never grows past the small tabletop tier however roomy the pane is.
 GEOM_COZY = ((4, 2), (3, 2))
@@ -148,9 +148,9 @@ PALETTE_DARK = {
 }
 PALETTE_LIGHT = {
     "PANEL": (238, 238, 238),
-    "SQL": (250, 250, 252), "SQD": (226, 231, 238),
-    "NEUTRAL": (148, 156, 170),
-    "AMBIENT": (198, 204, 212),
+    "SQL": (248, 248, 250), "SQD": (216, 222, 231),
+    "NEUTRAL": (72, 82, 104),
+    "AMBIENT": (140, 149, 165),
     "ICE": (2, 132, 199), "EMBER": (217, 119, 6),
     "MASS": (146, 64, 14),
     "PIP": (238, 242, 248),
